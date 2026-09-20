@@ -93,9 +93,27 @@ def validate_proposal(
     _check_anchor_is_real_substring(proposal.new_anchor_text, node.text)
     _check_anchor_length(proposal.new_anchor_text)
 
-    # --- Rule: *_REPLACE ops must point at a link that really exists -------
-    if op in (Operation.URL_REPLACE, Operation.STRING_REPLACE, Operation.URL_STRING_REPLACE):
+    # --- Rule: *_REPLACE and REMOVE_LINK ops must point at a link that
+    #     really exists - REMOVE_LINK is included here because it too
+    #     claims to be acting on a specific existing <a>, and that claim
+    #     needs the same hallucination check as any REPLACE op. -----------
+    if op in (Operation.URL_REPLACE, Operation.STRING_REPLACE,
+              Operation.URL_STRING_REPLACE, Operation.REMOVE_LINK):
         _check_existing_link_matches(proposal, node)
+
+    # --- REMOVE_LINK has no target at all - it's just deleting a dead
+    #     link, so none of the target/href resolution below applies.
+    #     Every other operation DOES need a real, resolvable target. -------
+    if op == Operation.REMOVE_LINK:
+        return ValidatedEdit(
+            node_id=proposal.node_id,
+            operation=op,
+            match_anchor_text=proposal.existing_anchor_text,
+            match_href=proposal.existing_href,
+            new_anchor_text=proposal.new_anchor_text,
+            new_href=None,
+            reason=proposal.reason,
+        )
 
     # --- Rule: target page must be real, and not the post itself -----------
     _check_target_is_valid(proposal.target_post_id, wp)

@@ -103,6 +103,20 @@ def apply_edit(parsed: ParsedPost, edit: ValidatedEdit):
                 f"to wrap in node {edit.node_id}"
             )
 
+    elif edit.operation == Operation.REMOVE_LINK:
+        # Edge case handler: the link this <a> pointed to is dead and
+        # nothing relevant was found to replace it with. .unwrap() is a
+        # built-in BeautifulSoup method that removes the tag itself but
+        # keeps its contents in place - "setup guide" stays as plain
+        # text, the <a href="..."> wrapper around it disappears.
+        a = _find_anchor_tag(tag, edit.match_anchor_text, edit.match_href)
+        if a is None:
+            raise RuntimeError(
+                f"REMOVE_LINK: could not re-locate anchor "
+                f"'{edit.match_anchor_text}' -> '{edit.match_href}' in node {edit.node_id}"
+            )
+        a.unwrap()
+
     else:
         raise ValueError(f"Unknown operation {edit.operation}")
 

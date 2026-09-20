@@ -26,7 +26,12 @@ from pydantic import BaseModel, Field
 
 class Operation(str, Enum):
     """
-    The five actions you described, collapsed to four real operations.
+    The five actions you described, collapsed to four real operations, plus
+    a fifth added later to cover an edge case: what happens when an EXISTING
+    link's target has gone dead (page deleted/404) and there's no good page
+    left to replace it with? None of the four original ops fit - they all
+    assume you're pointing at a real target. REMOVE_LINK covers that gap:
+    unwrap the <a>, keep the text, drop the dead link.
     ("URL replace" and "string same and URL replace" are the same thing:
     the anchor text staying identical IS a URL_REPLACE.)
     """
@@ -34,6 +39,8 @@ class Operation(str, Enum):
     STRING_REPLACE = "STRING_REPLACE"           # href same, anchor text changes
     URL_STRING_REPLACE = "URL_STRING_REPLACE"   # both change
     INJECTION = "INJECTION"                     # brand new link, nothing existed before
+    REMOVE_LINK = "REMOVE_LINK"                 # existing link is dead, no good replacement -
+                                                  # strip the <a>, keep the plain text
 
 
 class ExistingLink(BaseModel):
@@ -86,10 +93,11 @@ class LinkProposal(BaseModel):
     """
     node_id: str
     operation: Operation
-    existing_anchor_text: Optional[str] = None   # required for *_REPLACE ops
-    existing_href: Optional[str] = None          # required for *_REPLACE ops
+    existing_anchor_text: Optional[str] = None   # required for *_REPLACE and REMOVE_LINK ops
+    existing_href: Optional[str] = None          # required for *_REPLACE and REMOVE_LINK ops
     new_anchor_text: str
-    target_post_id: Optional[int] = None         # required for anything that sets a new href
+    target_post_id: Optional[int] = None         # required for anything that sets a new href;
+                                                  # left as None for REMOVE_LINK (no target)
     reason: str = ""                             # optional, useful for the review UI/logs
 
 
@@ -98,12 +106,13 @@ class ValidatedEdit(BaseModel):
     Output of the validator (point 4). Only objects of this type are allowed
     to reach the patcher. new_href has been resolved by OUR code from
     WordPress's own permalink for target_post_id - it was never typed by the
-    LLM.
+    LLM. new_href is Optional because REMOVE_LINK has no target at all - it
+    just strips the <a> tag, so there's no href to resolve.
     """
     node_id: str
     operation: Operation
-    match_anchor_text: Optional[str] = None   # text to find in the node (for REPLACE ops)
-    match_href: Optional[str] = None          # href to find in the node (for REPLACE ops)
+    match_anchor_text: Optional[str] = None   # text to find in the node (for REPLACE/REMOVE ops)
+    match_href: Optional[str] = None          # href to find in the node (for REPLACE/REMOVE ops)
     new_anchor_text: str
-    new_href: str
+    new_href: Optional[str] = None            # None only for REMOVE_LINK
     reason: str = ""
