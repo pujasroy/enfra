@@ -1,0 +1,5 @@
+__pycache__/
+   *.pyc
+   finetuned-interlinking-model/
+   training_data.jsonl
+   .DS_Store
