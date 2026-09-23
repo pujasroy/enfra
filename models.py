@@ -32,8 +32,6 @@ class Operation(str, Enum):
     left to replace it with? None of the four original ops fit - they all
     assume you're pointing at a real target. REMOVE_LINK covers that gap:
     unwrap the <a>, keep the text, drop the dead link.
-    ("URL replace" and "string same and URL replace" are the same thing:
-    the anchor text staying identical IS a URL_REPLACE.)
     """
     URL_REPLACE = "URL_REPLACE"                # anchor text same, href changes
     STRING_REPLACE = "STRING_REPLACE"           # href same, anchor text changes
@@ -111,7 +109,7 @@ class ValidatedEdit(BaseModel):
     """
     node_id: str
     operation: Operation
-    match_anchor_text: Optional[str] = None   # text to find in the node (for REPLACE/REMOVE ops)
+    match_anchor_text: Optional[str] = None   # this notation is used as anchor text is present as string for all four operations and not present (hence why None) for REMOVE_LINK operation
     match_href: Optional[str] = None          # href to find in the node (for REPLACE/REMOVE ops)
     new_anchor_text: str
     new_href: Optional[str] = None            # None only for REMOVE_LINK
