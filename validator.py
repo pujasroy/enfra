@@ -23,6 +23,31 @@ MIN_ANCHOR_WORDS = 1
 MAX_ANCHOR_WORDS = 8
 MAX_LINKS_PER_NODE = 1   # keep it simple: at most one new/changed link per node
 
+# --- Cross-node dedup cap ---------------------------------------------------
+# This is the fix for the "lost context" concern: no matter how the LLM
+# calls are split up (one call per node, batched, or a single call for the
+# whole post), the model has no reliable memory of what it already linked
+# to elsewhere in the post. Rather than trying to fix that with prompting
+# or bigger context windows, we enforce the guarantee deterministically,
+# here, after every proposal has come back - counting how many times each
+# target_post_id gets linked in a SINGLE validate_all() run (i.e. one
+# refresh pass over one post) and rejecting anything past the cap.
+MAX_LINKS_PER_TARGET_PER_RUN = 1
+
+# Operations that actually point the post at a target page. This has to
+# match validate_proposal()'s own logic below exactly: every operation
+# EXCEPT REMOVE_LINK goes through _check_target_is_valid() and resolves a
+# real href from target_post_id - including STRING_REPLACE, which (despite
+# the name suggesting "just swap the anchor text") is still validated
+# against a target_post_id in this codebase (see validate_proposal). Only
+# REMOVE_LINK has no target at all, since it just deletes a dead link.
+_OPS_WITH_TARGET = (
+    Operation.URL_REPLACE,
+    Operation.STRING_REPLACE,
+    Operation.URL_STRING_REPLACE,
+    Operation.INJECTION,
+)
+
 
 class RejectionError(Exception):
     """Raised (and caught by the pipeline) with a human-readable reason,
@@ -143,11 +168,22 @@ def validate_all(
     Batch entrypoint used by the pipeline. Returns (accepted, rejected)
     so the caller can log/show rejections instead of just dropping them
     silently - that log is your early-warning system for prompt drift.
+
+    This is also where the cross-node dedup cap lives (see
+    MAX_LINKS_PER_TARGET_PER_RUN above): it's enforced HERE, not inside
+    validate_proposal(), because a single proposal has no way to know what
+    earlier proposals in the same run already did - only the loop that
+    walks the whole batch can see that. That's deliberate: it means the
+    cap holds regardless of whether `proposals` came from 217 separate
+    per-node calls, a handful of batched calls, or one call for the entire
+    post - the LLM's call granularity never affects the guarantee, because
+    the guarantee doesn't live in the LLM.
     """
     accepted: List[ValidatedEdit] = []
     rejected: List[Tuple[LinkProposal, str]] = []
 
     links_used_per_node = {}
+    links_used_per_target = {}
 
     for p in proposals:
         node = nodes_by_id.get(p.node_id)
@@ -159,10 +195,31 @@ def validate_all(
             rejected.append((p, "Per-node link cap exceeded"))
             continue
 
+        # --- Cross-node cap: reject BEFORE validate_proposal() resolves the
+        #     real href, so a proposal that would just be duplicate linking
+        #     to an already-saturated target never even reaches the
+        #     WordPress lookups. Checked against the model's raw claim
+        #     (proposal.operation / target_post_id), not a resolved edit. --
+        if p.operation in _OPS_WITH_TARGET and p.target_post_id is not None:
+            used = links_used_per_target.get(p.target_post_id, 0)
+            if used >= MAX_LINKS_PER_TARGET_PER_RUN:
+                rejected.append((
+                    p,
+                    f"target_post_id={p.target_post_id} already linked "
+                    f"{used} time(s) elsewhere in this run "
+                    f"(cap={MAX_LINKS_PER_TARGET_PER_RUN}). Rejecting to avoid "
+                    f"over-linking the same page across the post."
+                ))
+                continue
+
         try:
             edit = validate_proposal(p, node, wp, current_post_id)
             accepted.append(edit)
             links_used_per_node[p.node_id] = links_used_per_node.get(p.node_id, 0) + 1
+            if p.operation in _OPS_WITH_TARGET and p.target_post_id is not None:
+                links_used_per_target[p.target_post_id] = (
+                    links_used_per_target.get(p.target_post_id, 0) + 1
+                )
         except RejectionError as e:
             rejected.append((p, str(e)))
 
