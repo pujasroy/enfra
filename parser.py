@@ -90,6 +90,19 @@ TEXT_TAGS = {"p", "li", "h2", "h3", "h4", "h5", "h6", "figcaption", "td", "th"}
 BLOCK_LEVEL_TAGS = TEXT_TAGS | {
     "div", "ul", "ol", "table", "figure", "blockquote",
     "section", "article", "header", "footer", "aside", "form", "pre",
+    # h1 is deliberately NOT in TEXT_TAGS (the title isn't a linkable node),
+    # but it still has to be a BOUNDARY - otherwise pass 3 sees it as
+    # "not a block tag" and swallows the whole <h1> into a loose-text
+    # <span>, which both mislabels the title as linkable text AND wraps a
+    # heading tag inside a span (invalid nesting). Found by running the
+    # parser on a real post - see blog_post.html / dump_nodes.py.
+    "h1",
+    # thead/tbody/tr aren't text-bearing themselves, but a <table>'s direct
+    # children when scanned as a container - if they're not treated as
+    # boundaries, pass 3 wraps them in a <span> straight inside <table>,
+    # which is invalid HTML (a <span> can't be a direct child of <table>)
+    # and flattens every cell's text into one fake "loose text" node.
+    "thead", "tbody", "tr",
 }
 
 NODE_ID_ATTR = "data-il-node-id"   # "il" = interlinking. Internal bookkeeping
@@ -128,16 +141,34 @@ class ParsedPost:
 
 
 def _is_leaf_text_div(tag: Tag) -> bool:
+    """
+    True only for a <div> that's a genuine paragraph substitute: has real
+    text, and no nested block-level tag inside it. A structural wrapper
+    div (containing other divs, paragraphs, headings, etc.) fails this
+    and is correctly left alone - only its qualifying leaf children get
+    picked up, not the wrapper itself.
+    """
+    # Step 1: get all the text inside this div, trimmed of whitespace.
     text_inside = tag.get_text(strip=True)
 
+    # Step 2: if there's no real text at all, this div can't be a leaf
+    # text node - there's nothing to link. Stop here.
     if text_inside == "":
         return False
 
+    # Step 3: look for any block-level tag (div, p, li, heading, table,
+    # figure, etc.) ANYWHERE inside this div, at any depth.
     found_block_tag = tag.find(BLOCK_LEVEL_TAGS)
 
+    # Step 4: if we found one, this div contains real structure inside
+    # it (like a nested <p> or another <div>) - so it's a WRAPPER, not a
+    # paragraph substitute. Reject it.
     if found_block_tag is not None:
         return False
 
+    # Step 5: we got here only if there WAS real text (step 2 didn't
+    # stop us) AND there was NO nested block tag (step 4 didn't stop
+    # us). That's exactly what a leaf text div looks like - accept it.
     return True
 
 
@@ -239,6 +270,18 @@ def parse_post(html: str) -> ParsedPost:
         if tag.name != "figcaption" and tag.find_parent(["figure", "script", "style", "pre", "code"]):
             continue
 
+        # Empty tag - real WordPress content is full of these (Gutenberg
+        # leaves behind stray <p></p> as spacing between blocks; this real
+        # post has 36 of them). An empty node can never carry a link -
+        # there's no text for an anchor to be a substring of - so it's
+        # pure waste downstream: a candidate-retrieval call and an LLM
+        # call for nothing, every single refresh. Passes 2 and 3 already
+        # skip empty content (_is_leaf_text_div's text_inside=="" check,
+        # _run_has_text) - this pass was the one gap. Found by running on
+        # a real, unedited WordPress export rather than hand-built HTML.
+        if not tag.get_text(strip=True):
+            continue
+
         node_id = f"n{counter}"
         counter += 1
         nodes.append(_make_node(tag, node_id))
@@ -264,7 +307,20 @@ def parse_post(html: str) -> ParsedPost:
     # so we don't recurse into inline tags (span/strong/em/a/...) - only
     # BLOCK_LEVEL_TAGS containers get their direct children grouped; an
     # inline tag's own children get swept up as part of its parent's run.
-    candidate_containers = [t for t in soup.find_all(True) if t.name in BLOCK_LEVEL_TAGS]
+    # h1 (and any future tag that's a boundary but NOT a text container) is
+    # excluded here on purpose: it's in BLOCK_LEVEL_TAGS so it correctly
+    # stops a run when scanning its PARENT (e.g. <article>), but if it were
+    # also scanned as a container itself, its own bare text would look like
+    # a "loose run with no wrapping tag" and get wrapped in a <span> INSIDE
+    # the <h1> - wrongly turning the title into a linkable node through the
+    # back door, and nesting a <span> inside an <h1>. h1 already has a
+    # deliberate answer (it's not in TEXT_TAGS, so pass 1 skips it on
+    # purpose) - pass 3 must respect that, not silently override it.
+    BOUNDARY_ONLY_TAGS = {"h1"}
+    candidate_containers = [
+        t for t in soup.find_all(True)
+        if t.name in BLOCK_LEVEL_TAGS and t.name not in BOUNDARY_ONLY_TAGS
+    ]
 
     for container in candidate_containers:
         if container.find_parent(attrs={NODE_ID_ATTR: True}):
