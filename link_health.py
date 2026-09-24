@@ -37,8 +37,39 @@ from models import ExistingLink, LinkableNode, LinkProposal, Operation, Candidat
 from wp_client import WordPressClient
 
 
+# Path fragments that mark a same-domain URL as WordPress structural/
+# navigational, never a trackable content post: the site root, author
+# archives, taxonomy archives, feeds. wp.list_candidate_pages() only ever
+# lists actual posts - it was never going to contain these - so without
+# this check, EVERY post's own nav links (homepage, author bio, category
+# links) get misread as "internal, and not found in the candidate list" ->
+# treated as dead -> proposed for REMOVAL. That's a real logic gap, not a
+# sandbox artifact: it would misfire on any real post, on any machine,
+# every time, because these URLs were never going to be "found alive" by
+# a check that only knows about posts.
+_NON_CONTENT_PATH_MARKERS = ("/author/", "/category/", "/tag/", "/feed/", "/page/")
+
+
 def _is_internal(href: str, site_domain: str) -> bool:
     return urlparse(href).netloc == urlparse(site_domain).netloc
+
+
+def _is_trackable_content_link(href: str) -> bool:
+    """
+    Same-domain doesn't automatically mean "a content post this system
+    should judge as alive or dead." The bare homepage, an author archive,
+    a category/tag archive, a feed URL - none of these are posts, so
+    checking them against the candidate-pages list can only ever say
+    "not found," which is the wrong conclusion (they were never meant to
+    be found there, not because they're dead, but because they're not
+    that kind of thing). This filters those out BEFORE the alive/dead
+    check ever runs, so they're left alone entirely - same treatment as
+    any link find_broken_links() was never asked to look at.
+    """
+    path = urlparse(href).path
+    if path in ("", "/"):
+        return False  # bare homepage
+    return not any(marker in path for marker in _NON_CONTENT_PATH_MARKERS)
 
 
 def _internal_link_is_alive(href: str, wp: WordPressClient, site_domain: str) -> bool:
@@ -88,9 +119,19 @@ def find_broken_links(
     for link in node.existing_links:
         if not link.href:
             continue
+
+        internal = _is_internal(link.href, site_domain)
+
+        # Same-domain nav/structural links (homepage, author bio, category
+        # archives, feeds) are never candidates for the dead-link check -
+        # see _is_trackable_content_link's docstring for why. Skip them
+        # entirely, same as if they weren't in existing_links at all.
+        if internal and not _is_trackable_content_link(link.href):
+            continue
+
         alive = (
             _internal_link_is_alive(link.href, wp, site_domain)
-            if _is_internal(link.href, site_domain)
+            if internal
             else _external_link_is_alive(link.href)
         )
         if not alive:

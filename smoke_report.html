@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Internal Linking Refresh - Best Content Optimization Tools</title>
+<style>
+  :root {
+    --bg: #0b0f14; --panel: #121821; --border: #232c38; --text: #e6edf3;
+    --muted: #8b98a5; --accent: #4f8cff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    line-height: 1.55;
+  }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .subtitle { color: var(--muted); margin: 0 0 20px; font-size: 14px; }
+  .badge {
+    display: inline-block; font-size: 11px; font-weight: 700; padding: 2px 8px;
+    border-radius: 999px; letter-spacing: .02em; text-transform: uppercase;
+  }
+  .badge-op { background: #1e293b; color: #93c5fd; }
+  .badge-review { background: #451a03; color: #fdba74; margin-left: 6px; }
+  .status-row { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 24px; }
+  .status-chip {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 14px; font-size: 13px;
+  }
+  .safety-pass { color: #4ade80; }
+  .safety-fail { color: #f87171; }
+  .columns { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 28px; }
+  @media (max-width: 900px) { .columns { grid-template-columns: 1fr; } }
+  .panel {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    overflow: hidden;
+  }
+  .panel-header {
+    padding: 10px 16px; border-bottom: 1px solid var(--border); font-weight: 700;
+    font-size: 13px; text-transform: uppercase; letter-spacing: .03em; color: var(--muted);
+    background: var(--panel); color: var(--muted);
+  }
+  /* The article itself - styled to actually read like the real blog post
+     (light page, real article typography), not like the dark dashboard
+     chrome around it. That's the point of this view: someone should be
+     able to look at either column and see "this is the post", not "this
+     is a debug panel". */
+  .panel-body {
+    background: #ffffff; color: #1a1a1a; padding: 32px 36px; max-height: 80vh;
+    overflow-y: auto; font-size: 17px; line-height: 1.7;
+    font-family: Georgia, "Times New Roman", serif;
+  }
+  .panel-body h1, .panel-body h2, .panel-body h3, .panel-body h4 {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    color: #0f172a; line-height: 1.3; margin: 1.4em 0 .5em;
+  }
+  .panel-body h1 { font-size: 30px; margin-top: 0; }
+  .panel-body h2 { font-size: 24px; }
+  .panel-body h3 { font-size: 19px; }
+  .panel-body p { margin: 0 0 1.1em; }
+  .panel-body ul, .panel-body ol { margin: 0 0 1.1em; padding-left: 1.4em; }
+  .panel-body li { margin-bottom: .4em; }
+  .panel-body blockquote {
+    border-left: 3px solid #cbd5e1; margin: 1.2em 0; padding: .2em 1em; color: #475569;
+  }
+  .panel-body code { background: #f1f5f9; padding: 1px 5px; border-radius: 4px; }
+  .panel-body a { color: #2563eb; text-decoration: underline; }
+  .panel-body img { max-width: 100%; height: auto; border-radius: 6px; margin: .6em 0; }
+  .panel-body table { border-collapse: collapse; width: 100%; margin: 1.2em 0; font-size: 15px; }
+  .panel-body th, .panel-body td { border: 1px solid #e2e8f0; padding: 8px 10px; text-align: left; }
+  .legend { font-size: 12px; color: var(--muted); margin-bottom: 20px; }
+  .legend span { display: inline-block; padding: 1px 6px; border-radius: 3px; margin-right: 6px; }
+  section { margin-bottom: 24px; }
+  section > h2 { font-size: 15px; margin: 0 0 10px; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
+  .edit-row {
+    background: var(--panel); border: 1px solid var(--border); border-left-width: 4px;
+    border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; font-size: 13px;
+  }
+  .edit-accepted { border-left-color: #4ade80; }
+  .edit-generated { border-left-color: #fb923c; }
+  .edit-rejected { border-left-color: #6b7280; opacity: .85; }
+  .edit-head { margin-bottom: 6px; }
+  .node-id { color: var(--muted); font-size: 12px; margin-left: 8px; }
+  .was { color: var(--muted); margin-bottom: 2px; }
+  .now code, .was code { background: #0d1117; padding: 1px 5px; border-radius: 4px; }
+  .reason { color: var(--muted); margin-top: 4px; font-style: italic; }
+  .empty { color: var(--muted); font-size: 13px; font-style: italic; }
+</style>
+</head>
+<body>
+  <h1>Internal Linking Refresh</h1>
+  <p class="subtitle">Best Content Optimization Tools &middot; DRY RUN - preview only</p>
+
+  <div class="status-row">
+    <div class="status-chip">Accepted edits: <strong>2</strong></div>
+    <div class="status-chip">Rejected proposals: <strong>1</strong></div>
+    <div class="status-chip">Needs human review: <strong>No</strong></div>
+    <div class="status-chip safety-pass">Safety checks: <strong>PASSED</strong></div>
+    <div class="status-chip">Nothing written (dry run)</div>
+  </div>
+
+  <div class="legend">
+    <span style="background:#fee2e2;color:#991b1b;text-decoration:line-through;padding:1px 4px;border-radius:3px;">red strikethrough</span> = link removed or changed (before)
+    &nbsp;&nbsp;
+    <span style="background:#dcfce7;color:#166534;padding:1px 4px;border-radius:3px;font-weight:600;text-decoration:none;">green</span> = link added or changed (after)
+  </div>
+
+  <div class="columns">
+    <div class="panel">
+      <div class="panel-header">Before</div>
+      <div class="panel-body"><h2>Best Tools</h2><p>Check out our <a href="https://enfra.ai/blog/old-post/" style="background:#fee2e2;color:#991b1b;text-decoration:line-through;padding:1px 4px;border-radius:3px;" title="Removed or changed by this run">old post</a> for more on SEO tools. Also see zoho integration mentioned briefly.</p><ul><li>Tool A</li><li>Tool B</li></ul></div>
+    </div>
+    <div class="panel">
+      <div class="panel-header">After</div>
+      <div class="panel-body"><h2>Best Tools</h2><p>Check out our <a href="https://enfra.ai/blog/content-refresh/" style="background:#dcfce7;color:#166534;padding:1px 4px;border-radius:3px;font-weight:600;text-decoration:none;" title="Added or changed by this run">content refresh guide</a> for more on SEO tools. Also see <a href="https://enfra.ai/blog/zoho-projects-integration/" style="background:#dcfce7;color:#166534;padding:1px 4px;border-radius:3px;font-weight:600;text-decoration:none;" title="Added or changed by this run">zoho integration</a> mentioned briefly.</p><ul><li>Tool A</li><li>Tool B</li></ul></div>
+    </div>
+  </div>
+
+  <section>
+    <h2>Accepted edits (2)</h2>
+    
+    <div class="edit-row edit-accepted">
+      <div class="edit-head">
+        <span class="badge badge-op">URL_REPLACE</span>
+        <span class="node-id">node n1</span>
+        
+      </div>
+      <div class="was">was: <code>old post</code> &rarr; <code>https://enfra.ai/blog/old-post/</code></div>
+      <div class="now">now: <code>content refresh guide</code> &rarr; <code>https://enfra.ai/blog/content-refresh/</code></div>
+      <div class="reason">Fresher target found.</div>
+    </div>
+    
+    <div class="edit-row edit-accepted">
+      <div class="edit-head">
+        <span class="badge badge-op">INJECTION</span>
+        <span class="node-id">node n2</span>
+        
+      </div>
+      
+      <div class="now">now: <code>zoho integration</code> &rarr; <code>https://enfra.ai/blog/zoho-projects-integration/</code></div>
+      <div class="reason">Passing mention of a real integration page.</div>
+    </div>
+    
+  </section>
+
+  <section>
+    <h2>Rejected proposals (1)</h2>
+    
+    <div class="edit-row edit-rejected">
+      <div class="edit-head">
+        <span class="badge badge-op">INJECTION</span>
+        <span class="node-id">node n3</span>
+      </div>
+      <div class="reason">rejected: target already linked elsewhere in this run</div>
+    </div>
+    
+  </section>
+
+  <section>
+    <h2>Safety checks</h2>
+    <ul><li>Safety checks passed.</li></ul>
+  </section>
+</body>
+</html>

@@ -115,3 +115,35 @@ def get_candidates(
         Candidate(target_post_id=pid, title=title, url=url)
         for _, pid, title, url in scored[:top_k]
     ]
+
+
+def get_all_candidates(
+    wp: WordPressClient,
+    page_titles: Dict[int, str],
+) -> List[Candidate]:
+    """
+    The full, real candidate list - every page WordPress reports, no
+    embedding, no scoring, no MIN_SIMILARITY cutoff, no top_k. Same list
+    for every node, since nothing here depends on node.text at all.
+
+    This is what "the decision rests with the LLM" actually requires: if
+    get_candidates() pre-filters to a shortlist before the LLM ever sees
+    the node, the LLM was never really the one deciding relevance - cosine
+    similarity already made that call upstream. This function hands over
+    the real universe of pages and lets the LLM's own judgment (in
+    llm_proposer_gemini.py's prompt) do 100% of the relevance filtering.
+
+    Only sane at small-to-medium candidate-pool sizes, since the whole
+    list goes into every node's prompt (fine at Enfra's ~20 real posts;
+    would need get_candidates()'s pre-filter back once a client site has
+    hundreds/thousands of pages and the full list would blow the prompt's
+    context budget).
+    """
+    out: List[Candidate] = []
+    for page in wp.list_candidate_pages():
+        pid = page["id"]
+        title = page_titles.get(pid, "")
+        if not title:
+            continue
+        out.append(Candidate(target_post_id=pid, title=title, url=page["url"]))
+    return out

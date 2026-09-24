@@ -14,8 +14,16 @@ Order of operations (matches the numbered list from the conversation):
                                     REMOVE_LINK (no good candidate) - see
                                     link_health.py for why this doesn't need
                                     an LLM call at all.
-  2. candidates.get_candidates   - per-node shortlist of REAL target pages
-                                    (used both by step 1.5 and step 3)
+  2. candidates.get_all_candidates - the FULL real candidate list (every
+                                    page, no scoring/filtering), computed
+                                    once and handed to every node - the
+                                    LLM does 100% of the relevance
+                                    judgment, not a cosine-similarity
+                                    pre-filter. candidates.get_candidates
+                                    (similarity-ranked) is still used, but
+                                    ONLY by step 1.5's dead-link repair,
+                                    which is a deterministic decision, not
+                                    an LLM one - see link_health.py.
   3. llm_proposer_gemini.propose_edits_for_nodes_batch - real Gemini call
                                     (called with one node per batch here,
                                     so the pipeline never needs the separate
@@ -40,7 +48,7 @@ from typing import List, Dict, Tuple
 from urllib.parse import urlparse
 
 from parser import parse_post
-from candidates import get_candidates
+from candidates import get_candidates, get_all_candidates
 from llm_proposer_gemini import propose_edits_for_nodes_batch
 from link_health import find_broken_links, build_fix_for_broken_link
 from validator import validate_all
@@ -137,30 +145,46 @@ def refresh_internal_links(
     # links (the edge case) - if found, skip the LLM for this node and
     # decide the fix deterministically. Otherwise, fall through to the
     # normal candidate + LLM flow.
+    #
+    # TWO different candidate sources, deliberately kept separate:
+    #   - all_candidates (get_all_candidates): the FULL real candidate
+    #     list, no embedding/scoring/cutoff - computed once, reused for
+    #     every node. This is what the LLM sees, so relevance judgment is
+    #     100% the model's call, not cosine similarity's.
+    #   - get_candidates() (similarity-ranked, per node): used ONLY for
+    #     the dead-link auto-repair path below, which is intentionally a
+    #     deterministic, non-LLM decision (see link_health.py's docstring)
+    #     - it needs the single best-ranked match, not the LLM's judgment.
     proposals: List[LinkProposal] = []
+    all_candidates = get_all_candidates(wp, page_titles)
+    # Nodes that need an LLM opinion are collected here instead of being
+    # sent one at a time. propose_edits_for_nodes_batch() already accepts
+    # any number of (node, candidates) pairs in a single request (see its
+    # docstring) - calling it once per node was just an earlier, simpler
+    # way to wire it up, and it has a real cost: Gemini's free tier caps
+    # requests at 5/minute, and a real post commonly has more linkable
+    # nodes than that, so a per-node loop can blow the quota (429
+    # RESOURCE_EXHAUSTED) before it gets through the first paragraph or
+    # two. Batching every eligible node into ONE call per post keeps this
+    # comfortably under the limit regardless of how many nodes a post has.
+    nodes_needing_llm: List[Tuple] = []
     for node in parsed.nodes:
-        cands = get_candidates(node, wp, page_titles)
-
         broken = find_broken_links(node, wp, site_domain)
         if broken:
             # Deterministic path - no LLM call for this node at all.
+            similarity_ranked = get_candidates(node, wp, page_titles)
             for broken_link in broken:
-                fix = build_fix_for_broken_link(node, broken_link, cands)
+                fix = build_fix_for_broken_link(node, broken_link, similarity_ranked)
                 if fix is not None:
                     proposals.append(fix)
             continue
 
-        if not cands:
+        if not all_candidates:
             continue
-        # Batch call with exactly ONE (node, candidates) pair - same call
-        # granularity as before (one Gemini call per node), just routed
-        # through the batch path instead of a separate single-node
-        # function. The batch schema's "no proposal" case (an empty list
-        # back) is simpler than the single-node path's has_proposal
-        # wrapper trick, so there's no real downside to always going
-        # through this one call shape, even for a batch of one.
-        node_proposals = propose_edits_for_nodes_batch([(node, cands)])
-        proposals.extend(node_proposals)
+        nodes_needing_llm.append((node, all_candidates))
+
+    if nodes_needing_llm:
+        proposals.extend(propose_edits_for_nodes_batch(nodes_needing_llm))
 
     # STEP 4: validate every proposal deterministically
     nodes_by_id = {n.node_id: n for n in parsed.nodes}
