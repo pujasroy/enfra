@@ -92,15 +92,25 @@ GENERATED_REPLACE, GENERATED_INJECTION.
 
 The first four are VERBATIM operations: the anchor text must already exist,
 word for word, in the node's own text. The last two are GENERATED
-operations: the anchor text is short new wording you write yourself,
-for when no phrase already in the node's text works as an anchor for the
-best candidate - e.g. the node's wording is about an older, less specific
-topic, and the most relevant candidate is a newer or more specific page
-the node's exact words never mention.
+operations: the FINAL displayed anchor is short new wording you write
+yourself, for when no existing phrase in the node's text works as-is for
+the best candidate - e.g. the node's wording is about an older, less
+specific topic, and the most relevant candidate is a newer or more
+specific page the node's exact words never quite name.
+
+IMPORTANT: a GENERATED operation is NOT for inserting a link with no
+connection to the node's actual text. It is a SMALL rewording of text that
+is ALREADY there and ALREADY at least somewhat related - never a full
+rewrite, and never used when a node has no real overlap with any
+candidate at all. If nothing in a node's text has any real connection to
+a relevant candidate, propose nothing for that node, exactly as you would
+today.
 
 STRONGLY PREFER a verbatim operation whenever any existing phrase in the
 node's text can reasonably serve as the anchor. Only use a GENERATED
-operation when you have checked and no existing phrase works.
+operation when you have checked and no existing phrase works AS WRITTEN,
+but a real, related phrase in the node's text is still there to build
+from.
 
 Hard rules (apply separately, per node):
   - You may ONLY pick target_post_id values that appear in THAT NODE'S OWN
@@ -119,6 +129,12 @@ Hard rules (apply separately, per node):
     URL_STRING_REPLACE, and GENERATED_REPLACE (all four require replacing a
     link that is really there). Leave both null for INJECTION and
     GENERATED_INJECTION (neither has an existing link to point at).
+  - For GENERATED_INJECTION ONLY: set existing_plain_text to a real,
+    verbatim phrase from that node's text that is NOT already part of a
+    link - this is the real text your generated_text is replacing. It must
+    be an exact substring of the node's text, same rule as new_anchor_text
+    for the verbatim ops. Leave existing_plain_text null for every other
+    operation.
   - If nothing in a node's candidate list is genuinely relevant, DO NOT
     include an entry for that node at all - it is fine, and expected, for
     your output to have fewer entries than there were nodes.

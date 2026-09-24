@@ -36,17 +36,24 @@ class Operation(str, Enum):
     the anchor text staying identical IS a URL_REPLACE.)
 
     GENERATED_REPLACE and GENERATED_INJECTION are a deliberate, separate
-    add-on: the ONLY two operations where the anchor text is LLM-authored
-    instead of a verbatim substring of the node's real text (see
-    LinkProposal.generated_text below). This covers the "the paragraph used
-    to be about content optimization, now a more relevant content-refresh
-    page exists, but the paragraph never literally says 'content refresh'"
-    case - relinking here requires generating new wording, not just picking
-    different existing words. Kept as their own named operations (not a
-    flag on the existing ones) so every check, log line, and review queue
-    can tell "verbatim, auto-safe" edits apart from "generated, needs a
-    human look" edits just by operation identity - see validator.py's
-    _OPS_WITH_GENERATED_TEXT and ValidatedEdit.requires_review.
+    add-on: the ONLY two operations where the FINAL anchor text is
+    LLM-authored instead of a verbatim substring of the node's real text
+    (see LinkProposal.generated_text below). This covers the "the paragraph
+    used to be about content optimization, now a more relevant
+    content-refresh page exists, but the paragraph never literally says
+    'content refresh'" case - relinking here requires a small amount of new
+    wording, not just picking different existing words. Both ops still stay
+    grounded in something real, though: GENERATED_REPLACE requires a real
+    existing LINK to replace (existing_anchor_text/existing_href, same as
+    URL_STRING_REPLACE), and GENERATED_INJECTION requires a real existing
+    PLAIN-TEXT phrase to replace (existing_plain_text) - neither op ever
+    inserts a generated anchor with nothing behind it in the node's actual
+    text; only the small swap-in text itself is generated. Kept as their
+    own named operations (not a flag on the existing ones) so every check,
+    log line, and review queue can tell "verbatim, auto-safe" edits apart
+    from "generated, needs a human look" edits just by operation identity -
+    see validator.py's _OPS_WITH_GENERATED_TEXT and
+    ValidatedEdit.requires_review.
     """
     URL_REPLACE = "URL_REPLACE"                # anchor text same, href changes
     STRING_REPLACE = "STRING_REPLACE"           # href same, anchor text changes
@@ -122,6 +129,13 @@ class LinkProposal(BaseModel):
                                                   # GENERATED_REPLACE ops
     existing_href: Optional[str] = None          # required for *_REPLACE, REMOVE_LINK, and
                                                   # GENERATED_REPLACE ops
+    existing_plain_text: Optional[str] = None    # ONLY for GENERATED_INJECTION - a real, existing
+                                                  # phrase in the node's text that is NOT already
+                                                  # part of a link. Checked as a verbatim substring
+                                                  # of node.text, same as any other real-text claim -
+                                                  # GENERATED_INJECTION is a swap of real text for a
+                                                  # short generated anchor, never a free-floating
+                                                  # insertion with nothing behind it.
     new_anchor_text: str
     generated_text: Optional[str] = None         # ONLY for GENERATED_REPLACE / GENERATED_INJECTION -
                                                   # LLM-authored anchor text, NOT checked as a

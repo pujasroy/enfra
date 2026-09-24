@@ -103,6 +103,41 @@ def apply_edit(parsed: ParsedPost, edit: ValidatedEdit):
                 f"to wrap in node {edit.node_id}"
             )
 
+    elif edit.operation == Operation.GENERATED_REPLACE:
+        # Mechanically identical to URL_STRING_REPLACE. validator.py already
+        # resolved new_anchor_text to the (validated) generated text, so by
+        # the time it gets here the patcher doesn't need to know verbatim
+        # vs generated - it's still "find this real <a>, change its href
+        # and its visible text."
+        a = _find_anchor_tag(tag, edit.match_anchor_text, edit.match_href)
+        if a is None:
+            raise RuntimeError(
+                f"GENERATED_REPLACE: could not re-locate anchor "
+                f"'{edit.match_anchor_text}' -> '{edit.match_href}' in node {edit.node_id}"
+            )
+        a["href"] = edit.new_href
+        a.string = edit.new_anchor_text
+
+    elif edit.operation == Operation.GENERATED_INJECTION:
+        # Unlike plain INJECTION, the phrase we search for/remove
+        # (edit.match_anchor_text - a REAL, grounded, existing plain-text
+        # phrase, proven by validator.py's _check_plain_text_is_real_substring)
+        # is NOT the same as what ends up displayed (edit.new_anchor_text -
+        # the generated anchor). _wrap_first_occurrence_in_link already
+        # supports this: `phrase` (what to find and remove) and
+        # `anchor_text` (what to display inside the new <a>) were always
+        # separate parameters - plain INJECTION just happens to pass the
+        # same value for both, since there's nothing to swap there.
+        ok = _wrap_first_occurrence_in_link(
+            tag, edit.match_anchor_text, edit.new_href, edit.new_anchor_text
+        )
+        if not ok:
+            raise RuntimeError(
+                f"GENERATED_INJECTION: could not find real phrase "
+                f"'{edit.match_anchor_text}' to replace with generated anchor "
+                f"'{edit.new_anchor_text}' in node {edit.node_id}"
+            )
+
     elif edit.operation == Operation.REMOVE_LINK:
         # Edge case handler: the link this <a> pointed to is dead and
         # nothing relevant was found to replace it with. .unwrap() is a

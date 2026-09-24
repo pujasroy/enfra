@@ -147,6 +147,29 @@ def _check_generated_text_length(generated_text: str):
         )
 
 
+def _check_plain_text_is_real_substring(existing_plain_text: Optional[str], node_text: str):
+    """
+    GENERATED_INJECTION's one grounding requirement. The generated anchor
+    doesn't float free - it replaces a real, existing, NOT-yet-linked
+    phrase that's already sitting in the node's text. Same logic as
+    _check_anchor_is_real_substring, just checking a different field
+    (existing_plain_text, not new_anchor_text), because for this op the
+    real-text guarantee and the displayed-text guarantee are two separate
+    fields, not one.
+    """
+    if not existing_plain_text:
+        raise RejectionError(
+            "existing_plain_text is required for GENERATED_INJECTION but was "
+            "empty or missing - there must be a real phrase to replace."
+        )
+    if existing_plain_text not in node_text:
+        raise RejectionError(
+            f'existing_plain_text "{existing_plain_text}" is not a verbatim substring '
+            f'of the node text - GENERATED_INJECTION must replace real, existing text, '
+            f'not insert something with nothing behind it. Rejecting.'
+        )
+
+
 def validate_proposal(
     proposal: LinkProposal,
     node: LinkableNode,
@@ -174,16 +197,31 @@ def validate_proposal(
         _check_anchor_length(proposal.new_anchor_text)
         anchor_text = proposal.new_anchor_text
 
-    # --- Rule: *_REPLACE, REMOVE_LINK, and GENERATED_REPLACE ops must point
-    #     at a link that really exists - REMOVE_LINK is included here
-    #     because it too claims to be acting on a specific existing <a>, and
-    #     GENERATED_REPLACE needs the same proof as URL_STRING_REPLACE does,
-    #     since generating a new anchor doesn't relax the requirement that
-    #     the link being replaced is real. -------------------------------
-    if op in (Operation.URL_REPLACE, Operation.STRING_REPLACE,
-              Operation.URL_STRING_REPLACE, Operation.REMOVE_LINK,
-              Operation.GENERATED_REPLACE):
+    # --- Rule: what has to be proven real, before this can patch anything.
+    #     Three different shapes, all ending in the same two values
+    #     (match_text, match_href) that the patcher will use to locate what
+    #     to change - the patcher never needs to know verbatim vs generated,
+    #     it only ever sees "find this, do that". -------------------------
+    if op == Operation.GENERATED_INJECTION:
+        # Grounded in a real PLAIN-TEXT phrase, not a link - see
+        # _check_plain_text_is_real_substring's docstring for why this is
+        # the one place GENERATED_INJECTION still has to prove something
+        # real exists in the node.
+        _check_plain_text_is_real_substring(proposal.existing_plain_text, node.text)
+        match_text, match_href = proposal.existing_plain_text, None
+    elif op in (Operation.URL_REPLACE, Operation.STRING_REPLACE,
+                Operation.URL_STRING_REPLACE, Operation.REMOVE_LINK,
+                Operation.GENERATED_REPLACE):
+        # Grounded in a real existing LINK - REMOVE_LINK is included
+        # because it too claims to be acting on a specific existing <a>,
+        # and GENERATED_REPLACE needs the same proof as URL_STRING_REPLACE
+        # does, since generating a new anchor doesn't relax the
+        # requirement that the link being replaced is real.
         _check_existing_link_matches(proposal, node)
+        match_text, match_href = proposal.existing_anchor_text, proposal.existing_href
+    else:
+        # Plain INJECTION - nothing existing to point at yet.
+        match_text, match_href = None, None
 
     # --- REMOVE_LINK has no target at all - it's just deleting a dead
     #     link, so none of the target/href resolution below applies.
@@ -192,8 +230,8 @@ def validate_proposal(
         return ValidatedEdit(
             node_id=proposal.node_id,
             operation=op,
-            match_anchor_text=proposal.existing_anchor_text,
-            match_href=proposal.existing_href,
+            match_anchor_text=match_text,
+            match_href=match_href,
             new_anchor_text=anchor_text,
             new_href=None,
             reason=proposal.reason,
@@ -209,8 +247,8 @@ def validate_proposal(
     return ValidatedEdit(
         node_id=proposal.node_id,
         operation=op,
-        match_anchor_text=proposal.existing_anchor_text,
-        match_href=proposal.existing_href,
+        match_anchor_text=match_text,
+        match_href=match_href,
         new_anchor_text=anchor_text,
         new_href=new_href,
         # Only the two generated-content ops require a human look before
