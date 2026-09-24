@@ -41,12 +41,36 @@ MAX_LINKS_PER_TARGET_PER_RUN = 1
 # the name suggesting "just swap the anchor text") is still validated
 # against a target_post_id in this codebase (see validate_proposal). Only
 # REMOVE_LINK has no target at all, since it just deletes a dead link.
+# GENERATED_REPLACE / GENERATED_INJECTION also resolve a real target and
+# href exactly like their verbatim counterparts - generating the anchor
+# text changes nothing about the href guarantee.
 _OPS_WITH_TARGET = (
     Operation.URL_REPLACE,
     Operation.STRING_REPLACE,
     Operation.URL_STRING_REPLACE,
     Operation.INJECTION,
+    Operation.GENERATED_REPLACE,
+    Operation.GENERATED_INJECTION,
 )
+
+# --- Generated-content add-on ------------------------------------------------
+# The ONLY two operations where the anchor text is LLM-authored rather than a
+# verbatim substring of node.text (see models.py's Operation docstring for
+# the motivating case). Everything else about these ops - target validity,
+# self-reference check, href resolution from WordPress, the dedup cap above -
+# is identical to the verbatim ops. The one rule that's relaxed is
+# _check_anchor_is_real_substring, and ONLY for these two.
+_OPS_WITH_GENERATED_TEXT = (
+    Operation.GENERATED_REPLACE,
+    Operation.GENERATED_INJECTION,
+)
+
+# Reusing the same word-count bounds as verbatim anchors - a generated
+# anchor still has to read like an anchor, not a run-on sentence. Kept as a
+# separate name (not just calling _check_anchor_length again) so the
+# rejection message is accurate about which field failed.
+GENERATED_MIN_WORDS = MIN_ANCHOR_WORDS
+GENERATED_MAX_WORDS = MAX_ANCHOR_WORDS
 
 
 class RejectionError(Exception):
@@ -101,6 +125,28 @@ def _check_not_self_referential(target_post_id: int, current_post_id: int):
         raise RejectionError("Proposal links a post to itself. Rejecting.")
 
 
+def _check_generated_text_present(generated_text: Optional[str]):
+    """
+    GENERATED_REPLACE / GENERATED_INJECTION skip the verbatim-substring
+    check on purpose, but they still can't be empty - this is the minimum
+    bar before we even look at length or resolve a target.
+    """
+    if not generated_text or not generated_text.strip():
+        raise RejectionError(
+            "generated_text is required for a GENERATED_* operation but was "
+            "empty or missing. Rejecting."
+        )
+
+
+def _check_generated_text_length(generated_text: str):
+    word_count = len(generated_text.split())
+    if not (GENERATED_MIN_WORDS <= word_count <= GENERATED_MAX_WORDS):
+        raise RejectionError(
+            f'generated_text "{generated_text}" has {word_count} words, outside '
+            f'allowed range [{GENERATED_MIN_WORDS}, {GENERATED_MAX_WORDS}]. Rejecting.'
+        )
+
+
 def validate_proposal(
     proposal: LinkProposal,
     node: LinkableNode,
@@ -114,16 +160,29 @@ def validate_proposal(
     """
     op = proposal.operation
 
-    # --- Rule: anchor text must always be genuine, verbatim text -----------
-    _check_anchor_is_real_substring(proposal.new_anchor_text, node.text)
-    _check_anchor_length(proposal.new_anchor_text)
+    # --- Rule: anchor text must always be genuine, verbatim text - UNLESS
+    #     this is one of the two generated-content ops, where the anchor is
+    #     deliberately LLM-authored instead. That's the one place this rule
+    #     branches; everything else in this function treats both cases the
+    #     same way from here on. -------------------------------------------
+    if op in _OPS_WITH_GENERATED_TEXT:
+        _check_generated_text_present(proposal.generated_text)
+        _check_generated_text_length(proposal.generated_text)
+        anchor_text = proposal.generated_text
+    else:
+        _check_anchor_is_real_substring(proposal.new_anchor_text, node.text)
+        _check_anchor_length(proposal.new_anchor_text)
+        anchor_text = proposal.new_anchor_text
 
-    # --- Rule: *_REPLACE and REMOVE_LINK ops must point at a link that
-    #     really exists - REMOVE_LINK is included here because it too
-    #     claims to be acting on a specific existing <a>, and that claim
-    #     needs the same hallucination check as any REPLACE op. -----------
+    # --- Rule: *_REPLACE, REMOVE_LINK, and GENERATED_REPLACE ops must point
+    #     at a link that really exists - REMOVE_LINK is included here
+    #     because it too claims to be acting on a specific existing <a>, and
+    #     GENERATED_REPLACE needs the same proof as URL_STRING_REPLACE does,
+    #     since generating a new anchor doesn't relax the requirement that
+    #     the link being replaced is real. -------------------------------
     if op in (Operation.URL_REPLACE, Operation.STRING_REPLACE,
-              Operation.URL_STRING_REPLACE, Operation.REMOVE_LINK):
+              Operation.URL_STRING_REPLACE, Operation.REMOVE_LINK,
+              Operation.GENERATED_REPLACE):
         _check_existing_link_matches(proposal, node)
 
     # --- REMOVE_LINK has no target at all - it's just deleting a dead
@@ -135,7 +194,7 @@ def validate_proposal(
             operation=op,
             match_anchor_text=proposal.existing_anchor_text,
             match_href=proposal.existing_href,
-            new_anchor_text=proposal.new_anchor_text,
+            new_anchor_text=anchor_text,
             new_href=None,
             reason=proposal.reason,
         )
@@ -152,8 +211,11 @@ def validate_proposal(
         operation=op,
         match_anchor_text=proposal.existing_anchor_text,
         match_href=proposal.existing_href,
-        new_anchor_text=proposal.new_anchor_text,
+        new_anchor_text=anchor_text,
         new_href=new_href,
+        # Only the two generated-content ops require a human look before
+        # this can ever be written to WordPress - see pipeline.py.
+        requires_review=(op in _OPS_WITH_GENERATED_TEXT),
         reason=proposal.reason,
     )
 
