@@ -59,6 +59,13 @@ class RefreshResult:
     written_to_wp: bool = False
     safety_check_passed: bool = True
     safety_check_notes: List[str] = field(default_factory=list)
+    # True if this result stopped short of writing ONLY because it contains
+    # at least one GENERATED_REPLACE/GENERATED_INJECTION edit (validator.py
+    # sets ValidatedEdit.requires_review for those) - distinct from dry_run,
+    # which the caller asked for on purpose. Lets a review UI tell "you
+    # asked to preview this" apart from "this needed a human regardless of
+    # what you asked for".
+    requires_review: bool = False
 
 
 def _run_safety_checks(
@@ -168,6 +175,14 @@ def refresh_internal_links(
     expected_removals = sum(1 for e in accepted if e.operation == Operation.REMOVE_LINK)
     safety_ok, safety_notes = _run_safety_checks(original_html, new_html, expected_removals)
 
+    # Generated-content edits (GENERATED_REPLACE / GENERATED_INJECTION) are
+    # never allowed to auto-publish, no matter what the caller passed for
+    # dry_run - see models.py's ValidatedEdit.requires_review docstring for
+    # why. This is enforced HERE, at the one place every edit funnels
+    # through before a write, the same reasoning as the dedup cap living in
+    # validate_all() rather than in each caller.
+    requires_review = any(e.requires_review for e in accepted)
+
     result = RefreshResult(
         post_id=post_id,
         original_html=original_html,
@@ -176,9 +191,10 @@ def refresh_internal_links(
         rejected=rejected,
         safety_check_passed=safety_ok,
         safety_check_notes=safety_notes,
+        requires_review=requires_review,
     )
 
-    if dry_run:
+    if dry_run or requires_review:
         return result  # point 7: hand this to a review UI, write nothing
 
     if safety_ok and accepted:
