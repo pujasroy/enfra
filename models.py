@@ -32,6 +32,21 @@ class Operation(str, Enum):
     left to replace it with? None of the four original ops fit - they all
     assume you're pointing at a real target. REMOVE_LINK covers that gap:
     unwrap the <a>, keep the text, drop the dead link.
+    ("URL replace" and "string same and URL replace" are the same thing:
+    the anchor text staying identical IS a URL_REPLACE.)
+
+    GENERATED_REPLACE and GENERATED_INJECTION are a deliberate, separate
+    add-on: the ONLY two operations where the anchor text is LLM-authored
+    instead of a verbatim substring of the node's real text (see
+    LinkProposal.generated_text below). This covers the "the paragraph used
+    to be about content optimization, now a more relevant content-refresh
+    page exists, but the paragraph never literally says 'content refresh'"
+    case - relinking here requires generating new wording, not just picking
+    different existing words. Kept as their own named operations (not a
+    flag on the existing ones) so every check, log line, and review queue
+    can tell "verbatim, auto-safe" edits apart from "generated, needs a
+    human look" edits just by operation identity - see validator.py's
+    _OPS_WITH_GENERATED_TEXT and ValidatedEdit.requires_review.
     """
     URL_REPLACE = "URL_REPLACE"                # anchor text same, href changes
     STRING_REPLACE = "STRING_REPLACE"           # href same, anchor text changes
@@ -39,6 +54,10 @@ class Operation(str, Enum):
     INJECTION = "INJECTION"                     # brand new link, nothing existed before
     REMOVE_LINK = "REMOVE_LINK"                 # existing link is dead, no good replacement -
                                                   # strip the <a>, keep the plain text
+    GENERATED_REPLACE = "GENERATED_REPLACE"     # like URL_STRING_REPLACE, but the new anchor
+                                                  # is LLM-generated, not verbatim node text
+    GENERATED_INJECTION = "GENERATED_INJECTION" # like INJECTION, but the new anchor/clause
+                                                  # is LLM-generated, not verbatim node text
 
 
 class ExistingLink(BaseModel):
@@ -88,12 +107,25 @@ class LinkProposal(BaseModel):
 
     Everything else (the actual href) is resolved by our own code later,
     from WordPress itself - never from the model's memory.
+
+    generated_text is the ONE deliberate exception to "always verbatim",
+    scoped to exactly two operations (GENERATED_REPLACE / GENERATED_INJECTION
+    - see Operation's docstring). It's a separate field from new_anchor_text
+    on purpose: new_anchor_text stays exclusively verbatim-checked for every
+    other operation, so which validation rule applies is never ambiguous -
+    it's decided by which field is populated, not by extra logic bolted onto
+    one shared field.
     """
     node_id: str
     operation: Operation
-    existing_anchor_text: Optional[str] = None   # required for *_REPLACE and REMOVE_LINK ops
-    existing_href: Optional[str] = None          # required for *_REPLACE and REMOVE_LINK ops
+    existing_anchor_text: Optional[str] = None   # required for *_REPLACE, REMOVE_LINK, and
+                                                  # GENERATED_REPLACE ops
+    existing_href: Optional[str] = None          # required for *_REPLACE, REMOVE_LINK, and
+                                                  # GENERATED_REPLACE ops
     new_anchor_text: str
+    generated_text: Optional[str] = None         # ONLY for GENERATED_REPLACE / GENERATED_INJECTION -
+                                                  # LLM-authored anchor text, NOT checked as a
+                                                  # verbatim substring of the node's text
     target_post_id: Optional[int] = None         # required for anything that sets a new href;
                                                   # left as None for REMOVE_LINK (no target)
     reason: str = ""                             # optional, useful for the review UI/logs
@@ -106,11 +138,19 @@ class ValidatedEdit(BaseModel):
     WordPress's own permalink for target_post_id - it was never typed by the
     LLM. new_href is Optional because REMOVE_LINK has no target at all - it
     just strips the <a> tag, so there's no href to resolve.
+
+    requires_review is True only for edits from GENERATED_REPLACE /
+    GENERATED_INJECTION - the two ops with LLM-authored, non-verbatim anchor
+    text. pipeline.py refuses to auto-write a run containing ANY edit with
+    requires_review=True, regardless of the caller's dry_run argument - see
+    refresh_internal_links(). Every verbatim op (the original five) keeps
+    requires_review=False and can auto-publish exactly as before.
     """
     node_id: str
     operation: Operation
-    match_anchor_text: Optional[str] = None   # this notation is used as anchor text is present as string for all four operations and not present (hence why None) for REMOVE_LINK operation
+    match_anchor_text: Optional[str] = None   # text to find in the node (for REPLACE/REMOVE ops)
     match_href: Optional[str] = None          # href to find in the node (for REPLACE/REMOVE ops)
     new_anchor_text: str
     new_href: Optional[str] = None            # None only for REMOVE_LINK
+    requires_review: bool = False             # True for GENERATED_REPLACE / GENERATED_INJECTION
     reason: str = ""
