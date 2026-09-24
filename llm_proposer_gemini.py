@@ -3,10 +3,13 @@ llm_proposer_gemini.py
 =======================
 STEP 3 from the theory (models.py's docstring): the ONE proposer this
 pipeline uses, wired to a real Gemini API call. There used to be a
-llm_proposer.py alongside this with a hand-written mock - that's gone now;
-this file owns SYSTEM_PROMPT / build_user_prompt / BATCH_SYSTEM_PROMPT /
-build_batch_user_prompt directly instead of importing them, so this is the
-single source of truth for both the prompts and the call that uses them.
+llm_proposer.py alongside this with a hand-written mock - that's gone now.
+There also used to be a separate single-node call path (propose_edits_for_
+node + SYSTEM_PROMPT + build_user_prompt) - that's gone too, once
+pipeline.py switched to always calling propose_edits_for_nodes_batch()
+(even for a single node, as a batch of one - see pipeline.py's main loop).
+This file now owns exactly one call shape: the batched one, with
+BATCH_SYSTEM_PROMPT / build_batch_user_prompt as its prompt-building half.
 
 WHY THIS STILL CAN'T HALLUCINATE A URL, even though it's now a real model
 call: the schema handed to Gemini is still LinkProposal.model_json_schema()
@@ -48,69 +51,19 @@ GEMINI_MODEL = "gemini-3.6-flash"
 
 # ---------------------------------------------------------------------------
 # Prompts. The critical design choice: the prompt gives the model
-#   - the node's plain text (nothing else from the post - no surrounding HTML)
+#   - each node's plain text (nothing else from the post - no surrounding HTML)
 #   - a numbered shortlist of real Candidate pages (from candidates.py)
 #   - the existing links already in that node (so it can propose URL_REPLACE /
 #     STRING_REPLACE / URL_STRING_REPLACE against something real)
 # and the response is forced into the LinkProposal schema (models.py) via
 # Gemini's structured-output mode (response_schema=...) below - not a plain
 # text completion regexed out afterwards.
-# ---------------------------------------------------------------------------
-
-SYSTEM_PROMPT = """You are an internal-linking assistant for a WordPress blog.
-You will be given:
-  1. The plain text of ONE paragraph/list-item/heading from a post.
-  2. A list of existing links already inside that text (if any).
-  3. A shortlist of real, existing internal pages you are allowed to link to.
-
-Your job: propose AT MOST ONE link edit for this text, chosen from these
-operations: URL_REPLACE, STRING_REPLACE, URL_STRING_REPLACE, INJECTION.
-
-Hard rules:
-  - You may ONLY pick target_post_id values that appear in the candidate
-    list given to you. Never invent an id or url.
-  - new_anchor_text MUST be an exact, verbatim substring of the given text.
-    Do not paraphrase, translate, or summarize it.
-  - For *_REPLACE operations, existing_anchor_text and existing_href MUST
-    exactly match one of the existing links given to you.
-  - If nothing in the candidate list is genuinely relevant, return no
-    proposal at all rather than forcing a weak link.
-  - Respond ONLY in the LinkProposal JSON schema you are given. Do not
-    output HTML, markdown, or any prose.
-"""
-
-
-def build_user_prompt(node: LinkableNode, candidates: List[Candidate]) -> str:
-    """
-    This is what actually gets sent to the model - never the full post HTML,
-    never other nodes' text, never a place to type a raw URL.
-    """
-    lines = [f'TEXT: "{node.text}"', ""]
-
-    if node.existing_links:
-        lines.append("EXISTING LINKS IN THIS TEXT:")
-        for l in node.existing_links:
-            lines.append(f'  - anchor_text="{l.anchor_text}" href="{l.href}"')
-    else:
-        lines.append("EXISTING LINKS IN THIS TEXT: none")
-    lines.append("")
-
-    lines.append("CANDIDATE PAGES YOU MAY LINK TO (pick target_post_id from here only):")
-    for c in candidates:
-        lines.append(f'  - target_post_id={c.target_post_id} title="{c.title}"')
-
-    return "\n".join(lines)
-
-
-# ---------------------------------------------------------------------------
-# BATCHED version - the middle ground between "one call per node" (safest,
-# but repeats the system prompt on every call) and "one call for the whole
-# post" (cheapest, but risks the model losing track of which node is which
-# once you stuff 200+ paragraphs into one prompt). This sends a GROUP of
-# nodes in a single call: the system prompt is paid for once per batch
-# instead of once per node, while each individual node block is still small
-# and clearly separated, so anchor-text matching stays as reliable as the
-# per-node version.
+#
+# This is ALWAYS a "batch" of nodes, even when pipeline.py calls it with
+# exactly one - see pipeline.py's main loop. A batch of one costs nothing
+# extra over a dedicated single-node prompt (still one node's text, one
+# candidate list, one "--- NODE <id> ---" header) and means there's only
+# ONE call shape to reason about in this file, not two.
 #
 # The response schema is just `list[LinkProposal]` (models.py, unchanged) -
 # the model returns ONE ENTRY PER NODE IT WANTS TO EDIT, and can leave a
@@ -198,11 +151,20 @@ def _get_client() -> genai.Client:
 
 class GeminiProposalResponse(BaseModel):
     """
-    The literal JSON schema shape Gemini is constrained to. Everything past
+    The literal JSON schema shape Gemini is constrained to for a SINGLE
+    object with an explicit "nothing to propose" case. Everything past
     has_proposal mirrors LinkProposal field-for-field (models.py) - this
     wrapper exists ONLY to give structured output a clean way to say "no
     edit for this node," it does not add any new capability the model
     could use to smuggle out a URL.
+
+    Nothing in THIS file uses it anymore - propose_edits_for_nodes_batch()
+    below doesn't need it, since an array can express "no proposal" just by
+    omitting an entry (no wrapper flag required). It's kept here because
+    candidates_agentic.py imports it for its own finalization step (an
+    agentic conversation still ends in one single-object decision, not an
+    array) - this file stays its single source of truth rather than a
+    second copy living in candidates_agentic.py.
     """
     has_proposal: bool
     node_id: Optional[str] = None
@@ -214,80 +176,15 @@ class GeminiProposalResponse(BaseModel):
     reason: Optional[str] = None
 
 
-def propose_edits_for_node(
-    node: LinkableNode,
-    candidates: List[Candidate],
-    return_debug: bool = False,
-):
-    """
-    Real Gemini call for a single node. Returns Optional[LinkProposal] (or
-    None if Gemini declines to propose anything, or nothing survives
-    back-conversion).
-
-    return_debug=True additionally returns the exact (request_prompt,
-    raw_response_json) pair, for the "show what's sent vs what comes back"
-    demo - see run_gemini_demo.py.
-    """
-    if not candidates:
-        return (None, None, None) if return_debug else None
-
-    user_prompt = build_user_prompt(node, candidates)
-
-    client = _get_client()
-
-    # Gemini occasionally returns 503 UNAVAILABLE under load - transient,
-    # unrelated to our request. A couple of short retries here means a
-    # random spike doesn't crash a live demo; a real, non-transient error
-    # (bad key, bad schema, 404) still raises immediately since we only
-    # catch ServerError, not every exception.
-    last_error = None
-    for attempt in range(3):
-        try:
-            response = client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=user_prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM_PROMPT,
-                    response_mime_type="application/json",
-                    response_schema=GeminiProposalResponse,
-                    temperature=0.1,
-                ),
-            )
-            break
-        except errors.ServerError as e:
-            last_error = e
-            if attempt < 2:
-                time.sleep(2 * (attempt + 1))  # 2s, then 4s
-    else:
-        raise last_error
-
-    raw_json = response.text  # exactly what Gemini returned, pre-parsing
-    parsed = GeminiProposalResponse.model_validate_json(raw_json)
-
-    proposal: Optional[LinkProposal] = None
-    if parsed.has_proposal:
-        # Re-validate against the REAL LinkProposal schema (models.py) -
-        # this is the actual enforcement point: if Gemini's wrapper fields
-        # don't satisfy LinkProposal's requirements, this raises rather
-        # than silently letting a malformed edit through to the validator.
-        proposal = LinkProposal(
-            node_id=parsed.node_id or node.node_id,
-            operation=parsed.operation,
-            existing_anchor_text=parsed.existing_anchor_text,
-            existing_href=parsed.existing_href,
-            new_anchor_text=parsed.new_anchor_text or "",
-            target_post_id=parsed.target_post_id,
-            reason=parsed.reason or "",
-        )
-
-    if return_debug:
-        return proposal, user_prompt, raw_json
-    return proposal
-
-
 def _call_with_retry(user_prompt: str, system_prompt: str, response_schema):
-    """Shared retry wrapper (see the comment in propose_edits_for_node) so
-    both the per-node and batch paths get the same 503-resilience."""
+    """
+    Shared retry wrapper around client.models.generate_content(). Gemini
+    occasionally returns 503 UNAVAILABLE under load - transient, unrelated
+    to our request - so this retries up to 3 times (2s, then 4s backoff)
+    on THAT specific error only. A real, non-transient error (bad key, bad
+    schema, 404 for a deprecated model) still raises immediately, since we
+    only catch errors.ServerError, not every exception.
+    """
     client = _get_client()
     last_error = None
     for attempt in range(3):
@@ -314,18 +211,19 @@ def propose_edits_for_nodes_batch(
     return_debug: bool = False,
 ):
     """
-    BATCHED real Gemini call - the middle ground between one call per node
-    and one call for the entire post. Sends `nodes_and_candidates` (a GROUP
-    of nodes, see pipeline_batched.py's BATCH_SIZE) in ONE request, and
-    gets back a JSON array of proposals: one entry per node Gemini decided
-    to edit, and it may return fewer entries than nodes if some had
-    nothing worth linking (see BATCH_SYSTEM_PROMPT).
+    THE proposer call - real Gemini, structured output. Sends
+    `nodes_and_candidates` (any number of nodes, including a batch of just
+    one - see pipeline.py's main loop) in ONE request, and gets back a
+    JSON array of proposals: one entry per node Gemini decided to edit,
+    and it may return fewer entries than nodes if some had nothing worth
+    linking (see BATCH_SYSTEM_PROMPT).
 
     response_schema=list[LinkProposal] here - note this is the REAL
-    LinkProposal from models.py directly, no wrapper needed this time,
-    because "an empty/missing entry for a node" is how "no edit" is
-    expressed at the array level - there's no per-node has_proposal flag
-    to fake, unlike the single-node version above.
+    LinkProposal from models.py directly, no wrapper needed. "An
+    empty/missing entry for a node" is how "no edit for that node" is
+    expressed at the array level - unlike GeminiProposalResponse (above,
+    still used by candidates_agentic.py), there's no per-node has_proposal
+    flag to fake, because an array can just omit an entry instead.
 
     Returns List[LinkProposal] - feed straight into validator.validate_all(),
     unchanged.
@@ -339,9 +237,9 @@ def propose_edits_for_nodes_batch(
 
     raw_json = response.text
     items = json.loads(raw_json)
-    # Re-validate every item against the REAL LinkProposal schema - same
-    # enforcement point as the single-node version: a malformed entry
-    # raises here rather than reaching the validator.
+    # Re-validate every item against the REAL LinkProposal schema - this is
+    # the actual enforcement point: a malformed entry raises here rather
+    # than silently reaching validator.py.
     proposals = [LinkProposal.model_validate(item) for item in items]
 
     if return_debug:
