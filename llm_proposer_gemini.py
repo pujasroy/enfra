@@ -86,17 +86,39 @@ list-item/heading from the same post, clearly separated by a
 text, existing links, and candidates in one node's block have nothing to
 do with any other node's block.
 
-For each node, you may propose AT MOST ONE link edit, chosen from these
-operations: URL_REPLACE, STRING_REPLACE, URL_STRING_REPLACE, INJECTION.
+For each node, you may propose AT MOST ONE link edit, chosen from these six
+operations: URL_REPLACE, STRING_REPLACE, URL_STRING_REPLACE, INJECTION,
+GENERATED_REPLACE, GENERATED_INJECTION.
+
+The first four are VERBATIM operations: the anchor text must already exist,
+word for word, in the node's own text. The last two are GENERATED
+operations: the anchor text is short new wording you write yourself,
+for when no phrase already in the node's text works as an anchor for the
+best candidate - e.g. the node's wording is about an older, less specific
+topic, and the most relevant candidate is a newer or more specific page
+the node's exact words never mention.
+
+STRONGLY PREFER a verbatim operation whenever any existing phrase in the
+node's text can reasonably serve as the anchor. Only use a GENERATED
+operation when you have checked and no existing phrase works.
 
 Hard rules (apply separately, per node):
   - You may ONLY pick target_post_id values that appear in THAT NODE'S OWN
     candidate list. Never invent an id or url, and never use a candidate
     listed under a different node.
-  - new_anchor_text MUST be an exact, verbatim substring of THAT NODE'S text.
-    Do not paraphrase, translate, or summarize it.
-  - For *_REPLACE operations, existing_anchor_text and existing_href MUST
-    exactly match one of the existing links given for that node.
+  - For URL_REPLACE, STRING_REPLACE, URL_STRING_REPLACE, INJECTION:
+    new_anchor_text MUST be an exact, verbatim substring of THAT NODE'S
+    text. Do not paraphrase, translate, or summarize it.
+  - For GENERATED_REPLACE, GENERATED_INJECTION: write your new anchor into
+    generated_text - a short, natural phrase (1-8 words), in the same
+    voice/tone as the surrounding text. Also copy that same text into
+    new_anchor_text (the field is always required by the schema, but for
+    these two operations only generated_text is actually used).
+  - existing_anchor_text and existing_href MUST exactly match one of the
+    existing links given for that node, for URL_REPLACE, STRING_REPLACE,
+    URL_STRING_REPLACE, and GENERATED_REPLACE (all four require replacing a
+    link that is really there). Leave both null for INJECTION and
+    GENERATED_INJECTION (neither has an existing link to point at).
   - If nothing in a node's candidate list is genuinely relevant, DO NOT
     include an entry for that node at all - it is fine, and expected, for
     your output to have fewer entries than there were nodes.
