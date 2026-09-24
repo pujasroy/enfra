@@ -16,8 +16,12 @@ Order of operations (matches the numbered list from the conversation):
                                     an LLM call at all.
   2. candidates.get_candidates   - per-node shortlist of REAL target pages
                                     (used both by step 1.5 and step 3)
-  3. llm_proposer.propose_edits_for_node - LLM proposes structured edits only,
-                                    for nodes NOT already handled by step 1.5
+  3. llm_proposer_gemini.propose_edits_for_nodes_batch - real Gemini call
+                                    (called with one node per batch here,
+                                    so the pipeline never needs the separate
+                                    single-node call path), proposes
+                                    structured edits only, for nodes NOT
+                                    already handled by step 1.5
   4. validator.validate_all      - deterministic accept/reject, resolves real hrefs
   5. patcher.apply_all           - surgical DOM patch, nothing else touched
   6. safety checks + wp.push_post_html - abort on mismatch, else write with
@@ -37,7 +41,7 @@ from urllib.parse import urlparse
 
 from parser import parse_post
 from candidates import get_candidates
-from llm_proposer import propose_edits_for_node
+from llm_proposer_gemini import propose_edits_for_nodes_batch
 from link_health import find_broken_links, build_fix_for_broken_link
 from validator import validate_all
 from patcher import apply_all
@@ -141,9 +145,15 @@ def refresh_internal_links(
 
         if not cands:
             continue
-        proposal = propose_edits_for_node(node, cands)
-        if proposal is not None:
-            proposals.append(proposal)
+        # Batch call with exactly ONE (node, candidates) pair - same call
+        # granularity as before (one Gemini call per node), just routed
+        # through the batch path instead of a separate single-node
+        # function. The batch schema's "no proposal" case (an empty list
+        # back) is simpler than the single-node path's has_proposal
+        # wrapper trick, so there's no real downside to always going
+        # through this one call shape, even for a batch of one.
+        node_proposals = propose_edits_for_nodes_batch([(node, cands)])
+        proposals.extend(node_proposals)
 
     # STEP 4: validate every proposal deterministically
     nodes_by_id = {n.node_id: n for n in parsed.nodes}
