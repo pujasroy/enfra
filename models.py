@@ -32,8 +32,6 @@ class Operation(str, Enum):
     left to replace it with? None of the four original ops fit - they all
     assume you're pointing at a real target. REMOVE_LINK covers that gap:
     unwrap the <a>, keep the text, drop the dead link.
-    ("URL replace" and "string same and URL replace" are the same thing:
-    the anchor text staying identical IS a URL_REPLACE.)
 
     GENERATED_REPLACE and GENERATED_INJECTION are a deliberate, separate
     add-on: the ONLY two operations where the FINAL anchor text is
