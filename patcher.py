@@ -61,6 +61,46 @@ def _wrap_first_occurrence_in_link(tag, phrase: str, href: str, anchor_text: str
     return False
 
 
+def _relocate_anchor(tag, old_anchor_text: str, old_href: str, new_anchor_text: str, new_href: str) -> bool:
+    """
+    Used by STRING_REPLACE and URL_STRING_REPLACE.
+
+    THE BUG THIS REPLACES: the original implementation just retexted the
+    EXISTING <a> in place (a.string = new_anchor_text), leaving the <a>
+    at its old DOM position. validator.py's check on new_anchor_text only
+    proves that phrase exists SOMEWHERE in the node's text - not that
+    it's unique, and not that it has anything to do with where the old
+    anchor sits. So if new_anchor_text also occurs elsewhere in the
+    node's plain text (a real, ordinary case - words repeat), the reader
+    ends up seeing that phrase TWICE: once as the relocated-in-meaning
+    but not relocated-in-DOM link, and once still sitting there as
+    ordinary unlinked text at its original spot.
+
+    THE FIX: actually move the link. Unwrap the old <a> back into plain
+    text at its original position, then wrap the new anchor text's ACTUAL
+    occurrence using the same helper INJECTION already uses. This
+    guarantees exactly one live link afterward and no leftover duplicate,
+    whether new_anchor_text happens to land back on the same words, a
+    completely different spot in the node, or is identical text moved
+    onto itself (a true no-op, which is fine - unwrap then immediately
+    rewrap the same spot is indistinguishable from doing nothing).
+    """
+    a = _find_anchor_tag(tag, old_anchor_text, old_href)
+    if a is None:
+        return False
+
+    a.unwrap()
+    # unwrap() can leave the old anchor's text sitting right next to
+    # sibling NavigableStrings without merging into one - which would
+    # break _wrap_first_occurrence_in_link's per-text-node phrase search
+    # if new_anchor_text happens to span exactly where that old <a>
+    # boundary used to be. smooth() merges adjacent text nodes back into
+    # single strings, undoing that fragmentation before we search.
+    tag.smooth()
+
+    return _wrap_first_occurrence_in_link(tag, new_anchor_text, new_href, new_anchor_text)
+
+
 def apply_edit(parsed: ParsedPost, edit: ValidatedEdit):
     """Apply exactly one ValidatedEdit to the live tree."""
     tag = parsed.tag_for(edit.node_id)
@@ -75,23 +115,28 @@ def apply_edit(parsed: ParsedPost, edit: ValidatedEdit):
         a["href"] = edit.new_href   # only the href changes; anchor text untouched
 
     elif edit.operation == Operation.STRING_REPLACE:
-        a = _find_anchor_tag(tag, edit.match_anchor_text, edit.match_href)
-        if a is None:
+        # href is unchanged for this op, so old_href == new_href here -
+        # see _relocate_anchor's docstring for why this actually MOVES
+        # the link (unwrap + rewrap) instead of just retexting the
+        # existing <a> in place.
+        ok = _relocate_anchor(
+            tag, edit.match_anchor_text, edit.match_href, edit.new_anchor_text, edit.match_href
+        )
+        if not ok:
             raise RuntimeError(
                 f"STRING_REPLACE: could not re-locate anchor "
                 f"'{edit.match_anchor_text}' -> '{edit.match_href}' in node {edit.node_id}"
             )
-        a.string = edit.new_anchor_text   # only the visible text changes; href untouched
 
     elif edit.operation == Operation.URL_STRING_REPLACE:
-        a = _find_anchor_tag(tag, edit.match_anchor_text, edit.match_href)
-        if a is None:
+        ok = _relocate_anchor(
+            tag, edit.match_anchor_text, edit.match_href, edit.new_anchor_text, edit.new_href
+        )
+        if not ok:
             raise RuntimeError(
                 f"URL_STRING_REPLACE: could not re-locate anchor "
                 f"'{edit.match_anchor_text}' -> '{edit.match_href}' in node {edit.node_id}"
             )
-        a["href"] = edit.new_href
-        a.string = edit.new_anchor_text
 
     elif edit.operation == Operation.INJECTION:
         ok = _wrap_first_occurrence_in_link(
@@ -104,11 +149,18 @@ def apply_edit(parsed: ParsedPost, edit: ValidatedEdit):
             )
 
     elif edit.operation == Operation.GENERATED_REPLACE:
-        # Mechanically identical to URL_STRING_REPLACE. validator.py already
-        # resolved new_anchor_text to the (validated) generated text, so by
-        # the time it gets here the patcher doesn't need to know verbatim
-        # vs generated - it's still "find this real <a>, change its href
-        # and its visible text."
+        # NOT routed through _relocate_anchor, on purpose - and this is now
+        # the one real mechanical difference from URL_STRING_REPLACE.
+        # _relocate_anchor works by finding the new anchor text's ACTUAL
+        # occurrence in the node and wrapping it there - but generated_text
+        # is LLM-authored, not verbatim (see validator.py's
+        # _OPS_WITH_GENERATED_TEXT branch), so it typically doesn't exist
+        # anywhere in node.text to go find. There's nothing to relocate
+        # onto - so the correct move here really is "retext this exact
+        # <a> in place", which is also why this op can't have
+        # STRING_REPLACE's duplicate-phrase bug: a freshly-generated
+        # phrase isn't already sitting elsewhere in the node's plain text
+        # by construction (barring pure coincidence).
         a = _find_anchor_tag(tag, edit.match_anchor_text, edit.match_href)
         if a is None:
             raise RuntimeError(
