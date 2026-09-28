@@ -16,7 +16,7 @@ prevents "images disappeared" and "other content got rewritten" bugs.
 
 from __future__ import annotations
 from typing import List
-from bs4 import NavigableString
+from bs4 import BeautifulSoup, NavigableString
 
 from models import ValidatedEdit, Operation
 from parser import ParsedPost
@@ -30,11 +30,157 @@ def _find_anchor_tag(tag, anchor_text: str, href: str):
     return None
 
 
+def _wrap_phrase_across_boundaries(tag, phrase: str, href: str, anchor_text: str) -> bool:
+    """
+    Fallback used by _wrap_first_occurrence_in_link when `phrase` isn't
+    sitting inside a single text fragment - i.e. it's split across an
+    inline tag boundary, like "SEO tools" in
+    `Our <strong>SEO</strong> tools guide...`.
+
+    Works at the level of tag's DIRECT children (top-level text nodes and
+    inline tags) - exactly the shape a real paragraph has. Each direct
+    child's span in the flattened text is computed with the same
+    get_text() flattening parser.py uses to build node.text, so this
+    lines up with what the LLM saw and what validator.py already
+    approved.
+
+    Any child FULLY inside the match range moves into the new <a> as one
+    whole unit - so a <strong>SEO</strong> that's entirely consumed
+    keeps its bold formatting once relocated inside the link, no matter
+    how deeply nested its own insides are. Only the two EDGE children
+    (first/last, if only partially overlapped) ever get split, and only
+    if they're bare text - if the match's boundary instead falls partway
+    through a *tag* child (e.g. matching "SEO t" inside
+    <strong>SEO</strong>), there's no safe way to split part of a tag's
+    content without either mangling its formatting or guessing what the
+    reader wants, so that one case is rejected (returns False, no
+    mutation) rather than risking broken or misleading HTML. Overlapping
+    an existing <a> (or a tag that contains one) is rejected the same
+    way, to avoid nesting links.
+
+    Returns True and mutates `tag` in place on success.
+    """
+    children = list(tag.contents)
+    if not children:
+        return False
+
+    offsets = []
+    pos = 0
+    flat_parts = []
+    for child in children:
+        text = child if isinstance(child, NavigableString) else child.get_text()
+        offsets.append((pos, pos + len(text)))
+        flat_parts.append(text)
+        pos += len(text)
+    flat_text = "".join(flat_parts)
+
+    idx = flat_text.find(phrase)
+    if idx == -1:
+        return False
+    match_start, match_end = idx, idx + len(phrase)
+
+    overlap_indices = [i for i, (s, e) in enumerate(offsets) if e > match_start and s < match_end]
+    if not overlap_indices:
+        return False
+    first_i, last_i = overlap_indices[0], overlap_indices[-1]
+
+    # Never wrap an existing link (or something containing one) inside
+    # another link - checked up front, across ALL overlapping children,
+    # whether they'd end up fully or partially consumed.
+    for i in overlap_indices:
+        child = children[i]
+        if not isinstance(child, NavigableString) and (child.name == "a" or child.find("a") is not None):
+            return False
+
+    before_text = ""
+    after_text = ""
+    pieces = []
+    for i in overlap_indices:
+        child = children[i]
+        span_s, span_e = offsets[i]
+        fully_contained = span_s >= match_start and span_e <= match_end
+        if fully_contained:
+            pieces.append(child)
+            continue
+
+        # Partial overlap only ever happens at the two edges, and is
+        # only handled here for bare text - see docstring.
+        if not isinstance(child, NavigableString):
+            return False
+
+        text = str(child)
+        local_start = max(0, match_start - span_s)
+        local_end = min(span_e - span_s, match_end - span_s)
+        if i == first_i:
+            before_text = text[:local_start]
+        if i == last_i:
+            after_text = text[local_end:]
+        matched_slice = text[local_start:local_end]
+        if matched_slice:
+            pieces.append(matched_slice)
+
+    root = tag
+    while getattr(root, "parent", None) is not None:
+        root = root.parent
+    a_tag = root.new_tag("a", href=href)
+
+    if anchor_text == phrase:
+        # Preserve formatting: move the real pieces (tags and text) into
+        # the new <a> exactly as they were, just relocated.
+        for piece in pieces:
+            if isinstance(piece, str):
+                if piece:
+                    a_tag.append(piece)
+            else:
+                piece.extract()
+                a_tag.append(piece)
+    else:
+        # Generated anchor text (GENERATED_INJECTION): the displayed text
+        # is new wording, not the old phrase, so preserving the old
+        # formatting/substructure doesn't mean anything - just show the
+        # generated text and drop whatever formatting the old phrase had.
+        for piece in pieces:
+            if not isinstance(piece, str):
+                piece.extract()
+        a_tag.string = anchor_text
+
+    anchor_sibling = children[first_i - 1] if first_i > 0 else None
+
+    # Remove whatever's left of the overlapping children from the tree.
+    # Fully-contained tag pieces were already .extract()-ed above when
+    # moved into a_tag; the two edge text nodes (if any) still need
+    # removing here since only their matched slice was captured above.
+    for i in overlap_indices:
+        child = children[i]
+        if isinstance(child, NavigableString) and child.parent is not None:
+            child.extract()
+
+    new_nodes = [n for n in (before_text, a_tag, after_text) if n != ""]
+
+    if anchor_sibling is not None:
+        anchor_sibling.insert_after(*new_nodes)
+    else:
+        for offset_i, node in enumerate(new_nodes):
+            tag.insert(offset_i, node)
+
+    return True
+
+
 def _wrap_first_occurrence_in_link(tag, phrase: str, href: str, anchor_text: str):
     """
-    INJECTION case: find the exact text `phrase` inside `tag`'s text nodes
-    and wrap just that span in a new <a>. Everything else in the tag - other
+    INJECTION case: find the exact text `phrase` inside `tag` and wrap
+    just that span in a new <a>. Everything else in the tag - other
     text, existing child tags - is left untouched.
+
+    Tries the fast path first: `phrase` sitting whole inside a single
+    text fragment (the common case). If that fails - because `phrase`
+    is actually split across an inline tag boundary, like "SEO tools" in
+    `Our <strong>SEO</strong> tools guide...` - falls back to
+    _wrap_phrase_across_boundaries, which can move a fully-consumed
+    inline tag into the new link as one unit and only splits plain text
+    at the two edges. See that function's docstring for the one case it
+    still can't handle (a boundary landing partway through a tag's own
+    text).
     """
     for text_node in list(tag.find_all(string=True, recursive=True)):
         if phrase not in text_node:
@@ -45,10 +191,6 @@ def _wrap_first_occurrence_in_link(tag, phrase: str, href: str, anchor_text: str
 
         before, _, after = text_node.partition(phrase)
 
-        new_a = tag.new_tag if hasattr(tag, "new_tag") else None
-        soup = text_node.find_parent()  # any ancestor gives us access to the soup via .new_tag below
-        # BeautifulSoup tags don't carry a reference to the top-level soup
-        # directly on Tag, so we walk up to find an object with new_tag().
         root = tag
         while getattr(root, "parent", None) is not None:
             root = root.parent
@@ -58,7 +200,52 @@ def _wrap_first_occurrence_in_link(tag, phrase: str, href: str, anchor_text: str
         text_node.replace_with(before, a_tag, after)
         return True
 
-    return False
+    return _wrap_phrase_across_boundaries(tag, phrase, href, anchor_text)
+
+
+def phrase_is_patchable(tag, phrase: str) -> bool:
+    """
+    Read-only check: True if `phrase` can actually be located and
+    wrapped by _wrap_first_occurrence_in_link - INCLUDING the
+    boundary-crossing case that function now handles (e.g. "SEO tools"
+    split across `Our <strong>SEO</strong> tools guide...`).
+
+    Implemented as a dry run of the REAL wrap logic against a disposable
+    scratch copy (round-tripped through HTML, so the live tag is never
+    touched), rather than a separately-maintained simpler predicate -
+    so this check can never drift out of sync with what the patcher can
+    actually do. See _wrap_first_occurrence_in_link and
+    _wrap_phrase_across_boundaries's docstrings for exactly what
+    "patchable" covers and the one remaining limitation (a match
+    boundary falling partway through a nested tag's own text, e.g.
+    matching "SEO t" inside <strong>SEO</strong> - still rejected, since
+    there's no safe way to split part of a tag's formatting).
+    """
+    scratch = BeautifulSoup(str(tag), "html.parser").find(True)
+    if scratch is None:
+        return False
+    return _wrap_first_occurrence_in_link(scratch, phrase, "http://dry-run.invalid/", phrase)
+
+
+def relocate_is_patchable(tag, old_anchor_text: str, old_href: str, new_anchor_text: str) -> bool:
+    """
+    The equivalent patchability check for STRING_REPLACE/URL_STRING_REPLACE
+    (routed through _relocate_anchor, not _wrap_first_occurrence_in_link
+    directly). _relocate_anchor unwraps the OLD anchor and merges its text
+    into adjacent siblings (via .smooth()) BEFORE searching for
+    new_anchor_text - so what's findable afterward can differ from what's
+    findable right now, in the tag's current, unmodified state. This
+    simulates exactly that sequence on a disposable scratch copy (built by
+    round-tripping through HTML, so the real, live tag is never touched)
+    and then runs the same phrase_is_patchable check on the result.
+    """
+    scratch = BeautifulSoup(str(tag), "html.parser").find(True)
+    a = _find_anchor_tag(scratch, old_anchor_text, old_href)
+    if a is None:
+        return False
+    a.unwrap()
+    scratch.smooth()
+    return phrase_is_patchable(scratch, new_anchor_text)
 
 
 def _relocate_anchor(tag, old_anchor_text: str, old_href: str, new_anchor_text: str, new_href: str) -> bool:
