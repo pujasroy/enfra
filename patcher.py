@@ -22,6 +22,9 @@ from models import ValidatedEdit, Operation
 from parser import ParsedPost
 
 
+# Shared helper - used by URL_REPLACE, STRING_REPLACE, URL_STRING_REPLACE,
+# GENERATED_REPLACE and REMOVE_LINK to re-find the exact <a> a proposal
+# was made against, before touching it.
 def _find_anchor_tag(tag, anchor_text: str, href: str):
     """Locate the exact <a> inside `tag` that matches text+href."""
     for a in tag.find_all("a"):
@@ -30,6 +33,9 @@ def _find_anchor_tag(tag, anchor_text: str, href: str):
     return None
 
 
+# Logic for INJECTION / GENERATED_INJECTION (boundary-crossing fallback) -
+# only reached when the phrase spans an inline tag like <strong>/<em> and
+# can't be found inside one single text fragment.
 def _wrap_phrase_across_boundaries(tag, phrase: str, href: str, anchor_text: str) -> bool:
     """
     Fallback used by _wrap_first_occurrence_in_link when `phrase` isn't
@@ -166,6 +172,12 @@ def _wrap_phrase_across_boundaries(tag, phrase: str, href: str, anchor_text: str
     return True
 
 
+# Logic for INJECTION and GENERATED_INJECTION - both route through here.
+# For plain INJECTION, `phrase` and `anchor_text` are the same value
+# (find real text, wrap it, display it as-is). For GENERATED_INJECTION,
+# `phrase` is the real grounded text to find/remove and `anchor_text` is
+# the LLM-generated wording to show in its place - see apply_edit()'s
+# GENERATED_INJECTION branch below for why those two can differ.
 def _wrap_first_occurrence_in_link(tag, phrase: str, href: str, anchor_text: str):
     """
     INJECTION case: find the exact text `phrase` inside `tag` and wrap
@@ -203,6 +215,11 @@ def _wrap_first_occurrence_in_link(tag, phrase: str, href: str, anchor_text: str
     return _wrap_phrase_across_boundaries(tag, phrase, href, anchor_text)
 
 
+# Validation-time check for INJECTION / GENERATED_INJECTION (called from
+# validator.py, before a proposal is ever accepted) - not an operation's
+# own patch logic, but the read-only "could this actually be patched?"
+# guard that keeps validator.py's approvals in sync with what
+# _wrap_first_occurrence_in_link can really do.
 def phrase_is_patchable(tag, phrase: str) -> bool:
     """
     Read-only check: True if `phrase` can actually be located and
@@ -227,6 +244,9 @@ def phrase_is_patchable(tag, phrase: str) -> bool:
     return _wrap_first_occurrence_in_link(scratch, phrase, "http://dry-run.invalid/", phrase)
 
 
+# Validation-time check for STRING_REPLACE / URL_STRING_REPLACE (called
+# from validator.py) - the relocate-path equivalent of phrase_is_patchable
+# above.
 def relocate_is_patchable(tag, old_anchor_text: str, old_href: str, new_anchor_text: str) -> bool:
     """
     The equivalent patchability check for STRING_REPLACE/URL_STRING_REPLACE
@@ -248,6 +268,11 @@ def relocate_is_patchable(tag, old_anchor_text: str, old_href: str, new_anchor_t
     return phrase_is_patchable(scratch, new_anchor_text)
 
 
+# Logic for STRING_REPLACE and URL_STRING_REPLACE - both route through
+# here. For STRING_REPLACE the caller passes the SAME value for old_href
+# and new_href (only the anchor text moves); for URL_STRING_REPLACE the
+# caller passes a genuinely different new_href (both the text and the
+# link move) - see apply_edit()'s two branches below.
 def _relocate_anchor(tag, old_anchor_text: str, old_href: str, new_anchor_text: str, new_href: str) -> bool:
     """
     Used by STRING_REPLACE and URL_STRING_REPLACE.
@@ -293,6 +318,8 @@ def apply_edit(parsed: ParsedPost, edit: ValidatedEdit):
     tag = parsed.tag_for(edit.node_id)
 
     if edit.operation == Operation.URL_REPLACE:
+        # Logic for URL_REPLACE: same anchor text, new destination - find
+        # the existing <a> and swap only its href.
         a = _find_anchor_tag(tag, edit.match_anchor_text, edit.match_href)
         if a is None:
             raise RuntimeError(
@@ -302,6 +329,9 @@ def apply_edit(parsed: ParsedPost, edit: ValidatedEdit):
         a["href"] = edit.new_href   # only the href changes; anchor text untouched
 
     elif edit.operation == Operation.STRING_REPLACE:
+        # Logic for STRING_REPLACE: same link destination, new anchor
+        # text - unwrap the old <a> and rewrap the real new-text
+        # occurrence via _relocate_anchor.
         # href is unchanged for this op, so old_href == new_href here -
         # see _relocate_anchor's docstring for why this actually MOVES
         # the link (unwrap + rewrap) instead of just retexting the
@@ -316,6 +346,9 @@ def apply_edit(parsed: ParsedPost, edit: ValidatedEdit):
             )
 
     elif edit.operation == Operation.URL_STRING_REPLACE:
+        # Logic for URL_STRING_REPLACE: both the anchor text AND the
+        # destination change - same _relocate_anchor mechanism as
+        # STRING_REPLACE, but with a genuinely different new_href.
         ok = _relocate_anchor(
             tag, edit.match_anchor_text, edit.match_href, edit.new_anchor_text, edit.new_href
         )
@@ -326,6 +359,8 @@ def apply_edit(parsed: ParsedPost, edit: ValidatedEdit):
             )
 
     elif edit.operation == Operation.INJECTION:
+        # Logic for INJECTION: no prior link at all - find the real
+        # plain-text phrase and wrap a brand-new <a> around it.
         ok = _wrap_first_occurrence_in_link(
             tag, edit.new_anchor_text, edit.new_href, edit.new_anchor_text
         )
@@ -336,6 +371,9 @@ def apply_edit(parsed: ParsedPost, edit: ValidatedEdit):
             )
 
     elif edit.operation == Operation.GENERATED_REPLACE:
+        # Logic for GENERATED_REPLACE: LLM-authored anchor text, same
+        # link position - retext the existing <a> in place (not
+        # relocated, since generated text isn't verbatim in the node).
         # NOT routed through _relocate_anchor, on purpose - and this is now
         # the one real mechanical difference from URL_STRING_REPLACE.
         # _relocate_anchor works by finding the new anchor text's ACTUAL
@@ -358,6 +396,9 @@ def apply_edit(parsed: ParsedPost, edit: ValidatedEdit):
         a.string = edit.new_anchor_text
 
     elif edit.operation == Operation.GENERATED_INJECTION:
+        # Logic for GENERATED_INJECTION: no prior link, LLM-authored
+        # display text - find the REAL grounded phrase and wrap it, but
+        # show the generated wording instead of the phrase itself.
         # Unlike plain INJECTION, the phrase we search for/remove
         # (edit.match_anchor_text - a REAL, grounded, existing plain-text
         # phrase, proven by validator.py's _check_plain_text_is_real_substring)
@@ -378,6 +419,8 @@ def apply_edit(parsed: ParsedPost, edit: ValidatedEdit):
             )
 
     elif edit.operation == Operation.REMOVE_LINK:
+        # Logic for REMOVE_LINK: dead link, nothing good to replace it
+        # with - strip the <a> wrapper but keep its text as plain text.
         # Edge case handler: the link this <a> pointed to is dead and
         # nothing relevant was found to replace it with. .unwrap() is a
         # built-in BeautifulSoup method that removes the tag itself but
