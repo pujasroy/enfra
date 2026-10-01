@@ -24,8 +24,32 @@ doesn't change between them - only the base_url does.
 """
 
 from __future__ import annotations
+import os
 from typing import Dict, List, Optional
 import requests
+from bs4 import BeautifulSoup
+
+# WP's REST API caps per_page at 100 regardless of what's requested, so a
+# site with more than 100 posts needs real pagination, not a bigger
+# per_page value. This is a hard safety cap on how many PAGES of results
+# we'll walk (not how many posts exist) - just a guard against an
+# unexpectedly huge or misbehaving site turning one candidate-pool fetch
+# into an unbounded loop of HTTP calls; 200 pages * 100/page = 20,000
+# posts, comfortably past any realistic client site.
+_CANDIDATE_PAGE_SIZE = 100
+_MAX_CANDIDATE_PAGES = int(os.environ.get("WP_MAX_CANDIDATE_PAGES", "200"))
+
+
+def _plain_excerpt(html_excerpt: str) -> str:
+    """
+    WordPress's own excerpt.rendered comes back as a small blob of HTML
+    (usually one <p>...</p>, sometimes with a trailing "[...]" read-more
+    marker) - strip it down to plain text so it can go straight into an
+    LLM prompt without also feeding the model stray markup.
+    """
+    if not html_excerpt:
+        return ""
+    return BeautifulSoup(html_excerpt, "html.parser").get_text(" ", strip=True)
 
 
 class WordPressClient:
@@ -54,6 +78,14 @@ class WordPressClient:
         """
         self.base_url = base_url.rstrip("/")
         self.auth = auth
+        # Cached for the lifetime of this client instance - see
+        # list_candidate_pages()'s docstring for why re-fetching (and
+        # repaginating) the whole inventory on every single node, which is
+        # what candidates.get_candidates() would otherwise trigger once
+        # per node per post, is both wasteful and unnecessary within one
+        # run. Invalidated on push_post_html() since that can change the
+        # very content this cache holds.
+        self._candidate_pages_cache: Optional[List[Dict]] = None
 
     def _get(self, path: str, **params) -> Dict:
         r = requests.get(f"{self.base_url}{path}", params=params, auth=self.auth, timeout=10)
@@ -86,8 +118,99 @@ class WordPressClient:
             timeout=10,
         )
         r.raise_for_status()
+        # This post's own content likely just changed, which invalidates
+        # anything list_candidate_pages() cached about it (its excerpt,
+        # content, and - downstream in candidates.py/page_summarizer.py -
+        # its content-hash-keyed summary/embedding cache entries, which
+        # will naturally regenerate once the hash no longer matches).
+        self._candidate_pages_cache = None
 
     def list_candidate_pages(self) -> List[Dict]:
-        """Used by the candidate generator to know what pages exist to link to."""
-        data = self._get("/wp-json/wp/v2/posts", per_page=100)
-        return [{"id": p["id"], "url": p["link"]} for p in data]
+        """
+        Used by the candidate generator to know what pages exist to link to.
+        Includes each page's excerpt (plain text, HTML stripped) alongside
+        its id/url - WordPress's core REST API returns excerpt.rendered on
+        this same list endpoint by default, no extra request needed - so
+        candidates.py can hand the LLM a short summary of what a page
+        CURRENTLY says, not just its title. See models.py's Candidate.excerpt
+        for why title alone isn't enough to judge continued relevance.
+
+        Also includes each page's rendered content - the same list endpoint
+        already returns content.rendered for free, no extra request either -
+        so page_summarizer.py can generate a real LLM summary from the
+        page's actual current text when it wants something better than
+        WordPress's own blunt auto-excerpt. Public, filtered HTML (not
+        content.raw, which needs ?context=edit) - fine here since we only
+        ever read it to summarize, never to re-publish it.
+
+        PAGINATES across the full inventory rather than relying on a
+        single per_page=100 call - WP's REST API hard-caps per_page at
+        100, so a site with more than 100 posts used to have its
+        candidate pool silently truncated to whichever 100 the API
+        returned first, regardless of anything candidates.py's filtering
+        did downstream. That's the opposite of "handle sites with too
+        many posts" - walks /posts?page=1,2,3,... until WordPress's own
+        X-WP-TotalPages response header says there's nothing left (with a
+        _MAX_CANDIDATE_PAGES safety cap - see module-level comment - so a
+        misbehaving server can't turn this into an unbounded loop).
+
+        Cached for the lifetime of this client (see __init__) - called
+        once per NODE by candidates.get_candidates() once that becomes
+        the main per-node filter for large sites, and re-paginating the
+        entire inventory from scratch on every single node would be
+        exactly the kind of cost this whole filtering effort is trying to
+        cut.
+        """
+        if self._candidate_pages_cache is not None:
+            return self._candidate_pages_cache
+
+        all_posts: List[Dict] = []
+        page = 1
+        while True:
+            r = requests.get(
+                f"{self.base_url}/wp-json/wp/v2/posts",
+                params={"per_page": _CANDIDATE_PAGE_SIZE, "page": page},
+                auth=self.auth,
+                timeout=10,
+            )
+            if page > 1 and r.status_code == 400:
+                # WordPress's own way of saying "there is no page this far
+                # past the end" (rest_post_invalid_page_number) - a normal,
+                # expected end-of-pagination signal here, not an error.
+                break
+            r.raise_for_status()
+            batch = r.json()
+            if not batch:
+                break
+            all_posts.extend(batch)
+
+            total_pages_header = r.headers.get("X-WP-TotalPages")
+            total_pages = int(total_pages_header) if total_pages_header else None
+            if total_pages is not None and page >= total_pages:
+                break
+            if len(batch) < _CANDIDATE_PAGE_SIZE:
+                # Short page with no X-WP-TotalPages header to confirm it -
+                # treat a partial page as the last one rather than looping
+                # again just to confirm it's empty.
+                break
+
+            page += 1
+            if page > _MAX_CANDIDATE_PAGES:
+                print(
+                    f"  [wp_client] hit the {_MAX_CANDIDATE_PAGES}-page pagination "
+                    f"safety cap ({_MAX_CANDIDATE_PAGES * _CANDIDATE_PAGE_SIZE} posts) "
+                    "- stopping early. Raise WP_MAX_CANDIDATE_PAGES if this site "
+                    "genuinely has more posts than that."
+                )
+                break
+
+        self._candidate_pages_cache = [
+            {
+                "id": p["id"],
+                "url": p["link"],
+                "excerpt": _plain_excerpt(p.get("excerpt", {}).get("rendered", "")),
+                "content": p.get("content", {}).get("rendered", ""),
+            }
+            for p in all_posts
+        ]
+        return self._candidate_pages_cache
