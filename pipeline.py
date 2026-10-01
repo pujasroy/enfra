@@ -14,22 +14,42 @@ Order of operations (matches the numbered list from the conversation):
                                     REMOVE_LINK (no good candidate) - see
                                     link_health.py for why this doesn't need
                                     an LLM call at all.
-  2. candidates.get_all_candidates - the FULL real candidate list (every
+  2. candidates.get_all_candidates OR candidates.get_candidates - which
+                                    one depends on how big the site's
+                                    candidate pool is (see
+                                    CANDIDATE_POOL_FILTER_THRESHOLD below).
+                                    Below the threshold: get_all_candidates,
+                                    the FULL real candidate list (every
                                     page, no scoring/filtering), computed
-                                    once and handed to every node - the
-                                    LLM does 100% of the relevance
-                                    judgment, not a cosine-similarity
-                                    pre-filter. candidates.get_candidates
-                                    (similarity-ranked) is still used, but
-                                    ONLY by step 1.5's dead-link repair,
-                                    which is a deterministic decision, not
-                                    an LLM one - see link_health.py.
-  3. llm_proposer_gemini.propose_edits_for_nodes_batch - real Gemini call
-                                    (called with one node per batch here,
-                                    so the pipeline never needs the separate
-                                    single-node call path), proposes
-                                    structured edits only, for nodes NOT
-                                    already handled by step 1.5
+                                    once and handed to every node - the LLM
+                                    does 100% of the relevance judgment, not
+                                    a cosine-similarity pre-filter. At or
+                                    above it: get_candidates (similarity +
+                                    lexical blended, per node - see
+                                    candidates.py's module docstring for why
+                                    it's now solid enough to gate the real
+                                    decision, not just dead-link repair),
+                                    so a site with hundreds/thousands of
+                                    posts doesn't put its entire inventory
+                                    into every node's prompt. Either way,
+                                    get_candidates() is ALSO still used by
+                                    step 1.5's dead-link repair below, which
+                                    is a deterministic decision, not an LLM
+                                    one - see link_health.py.
+  3. llm_proposer_groq.propose_edits_for_nodes_batch - real Groq call
+                                    (all eligible nodes in ONE request per
+                                    post, not one call per node - see the
+                                    comment above nodes_needing_llm below),
+                                    proposes structured edits only, for
+                                    nodes NOT already handled by step 1.5.
+                                    Same call shape as the also-still-
+                                    present llm_proposer_gemini.py - swap
+                                    the import below to go back to Gemini
+                                    for the interlinking decision itself.
+                                    (page_summarizer.py's candidate-excerpt
+                                    generation is a SEPARATE choice of
+                                    provider - see its own module docstring
+                                    - independent of this one.)
   4. validator.validate_all      - deterministic accept/reject, resolves real hrefs
   5. patcher.apply_all           - surgical DOM patch, nothing else touched
   6. safety checks + wp.push_post_html - abort on mismatch, else write with
@@ -43,14 +63,33 @@ let the writer approve."
 """
 
 from __future__ import annotations
+import os
 from dataclasses import dataclass, field
 from typing import List, Dict, Tuple
 from urllib.parse import urlparse
 
 from parser import parse_post
 from candidates import get_candidates, get_all_candidates
-from llm_proposer_gemini import propose_edits_for_nodes_batch
+from llm_proposer_groq import propose_edits_for_nodes_batch
 from link_health import find_broken_links, build_fix_for_broken_link
+
+# Once a site's real candidate pool (every page wp.list_candidate_pages()
+# returns) is at or above this many pages, refresh_internal_links() stops
+# handing the LLM get_all_candidates()'s full, unscored inventory and
+# switches to candidates.get_candidates()'s similarity+lexical shortlist
+# per node instead - see this module's docstring point 2. Below the
+# threshold, get_all_candidates() stays the default specifically because
+# it's the MORE accurate choice when it's affordable: 100% of relevance
+# judgment stays with the LLM rather than a pre-filter's. 60 is a
+# deliberately conservative line (comfortably past Enfra's own ~20-30
+# posts, so nothing about today's real usage changes) rather than a
+# number tuned against a cost curve - see
+# test_candidate_filter_tuning.py's benchmark section for the actual
+# token-cost numbers behind why this needs to exist at all once a pool
+# gets into the hundreds.
+CANDIDATE_POOL_FILTER_THRESHOLD = int(
+    os.environ.get("CANDIDATE_POOL_FILTER_THRESHOLD", "60")
+)
 from validator import validate_all
 from patcher import apply_all
 from models import ValidatedEdit, LinkProposal, Operation
@@ -148,25 +187,39 @@ def refresh_internal_links(
     #
     # TWO different candidate sources, deliberately kept separate:
     #   - all_candidates (get_all_candidates): the FULL real candidate
-    #     list, no embedding/scoring/cutoff - computed once, reused for
-    #     every node. This is what the LLM sees, so relevance judgment is
-    #     100% the model's call, not cosine similarity's.
-    #   - get_candidates() (similarity-ranked, per node): used ONLY for
-    #     the dead-link auto-repair path below, which is intentionally a
-    #     deterministic, non-LLM decision (see link_health.py's docstring)
-    #     - it needs the single best-ranked match, not the LLM's judgment.
+    #     list, no embedding/scoring/cutoff, SAME list reused for every
+    #     node - only built/used at all when the pool is small enough
+    #     (below CANDIDATE_POOL_FILTER_THRESHOLD) that 100% of relevance
+    #     judgment can safely stay with the LLM, not a pre-filter's.
+    #   - get_candidates() (similarity + lexical blended, per node): used
+    #     for step 1.5's dead-link auto-repair below REGARDLESS of pool
+    #     size (that's a deterministic, non-LLM decision - see
+    #     link_health.py's docstring - it always needs the single
+    #     best-ranked match, never the full list). ALSO becomes the main
+    #     candidate source for the LLM path itself once the pool is at or
+    #     above the threshold - see module docstring and
+    #     CANDIDATE_POOL_FILTER_THRESHOLD above.
     proposals: List[LinkProposal] = []
-    all_candidates = get_all_candidates(wp, page_titles)
+    pool_size = len(wp.list_candidate_pages())
+    use_filtered_candidates = pool_size >= CANDIDATE_POOL_FILTER_THRESHOLD
+    # Only pay for get_all_candidates() - which summarizes/embeds-worth
+    # nothing itself, but DOES call get_or_generate_summary() for every
+    # single page - when the pool is small enough that we're actually
+    # going to use its output. Past the threshold, per-node
+    # get_candidates() calls below generate summaries for only the pages
+    # that end up relevant to each node, not the whole inventory up front.
+    all_candidates = None if use_filtered_candidates else get_all_candidates(wp, page_titles)
     # Nodes that need an LLM opinion are collected here instead of being
     # sent one at a time. propose_edits_for_nodes_batch() already accepts
     # any number of (node, candidates) pairs in a single request (see its
     # docstring) - calling it once per node was just an earlier, simpler
-    # way to wire it up, and it has a real cost: Gemini's free tier caps
-    # requests at 5/minute, and a real post commonly has more linkable
-    # nodes than that, so a per-node loop can blow the quota (429
-    # RESOURCE_EXHAUSTED) before it gets through the first paragraph or
-    # two. Batching every eligible node into ONE call per post keeps this
-    # comfortably under the limit regardless of how many nodes a post has.
+    # way to wire it up, and it has a real cost: any provider's free tier
+    # (Groq's or Gemini's) caps requests per minute/day, and a real post
+    # commonly has more linkable nodes than that per-minute cap allows, so
+    # a per-node loop can blow the quota before it gets through the first
+    # paragraph or two. Batching every eligible node into ONE call per
+    # post keeps this comfortably under the limit regardless of how many
+    # nodes a post has.
     nodes_needing_llm: List[Tuple] = []
     for node in parsed.nodes:
         broken = find_broken_links(node, wp, site_domain)
@@ -179,16 +232,34 @@ def refresh_internal_links(
                     proposals.append(fix)
             continue
 
-        if not all_candidates:
+        # Below the threshold, every node shares the one precomputed
+        # all_candidates list (the original behavior). At/above it, each
+        # node gets its OWN similarity+lexical shortlist - necessarily
+        # different per node, since get_candidates() scores against that
+        # node's specific text.
+        node_candidates = get_candidates(node, wp, page_titles) if use_filtered_candidates else all_candidates
+        if not node_candidates:
             continue
-        nodes_needing_llm.append((node, all_candidates))
+        nodes_needing_llm.append((node, node_candidates))
 
     if nodes_needing_llm:
-        proposals.extend(propose_edits_for_nodes_batch(nodes_needing_llm))
+        # all_nodes_in_order=parsed.nodes lets the prompt give each node a
+        # bit of surrounding-paragraph CONTEXT (see build_batch_user_prompt,
+        # defined in llm_proposer_gemini.py and shared/imported by
+        # llm_proposer_groq.py - see that file's docstring) - the model can
+        # then judge whether a
+        # candidate, or an EXISTING link already in the node, still fits
+        # the actual surrounding discussion, instead of judging one
+        # isolated sentence in a vacuum.
+        proposals.extend(propose_edits_for_nodes_batch(nodes_needing_llm, all_nodes_in_order=parsed.nodes))
 
-    # STEP 4: validate every proposal deterministically
-    nodes_by_id = {n.node_id: n for n in parsed.nodes}
-    accepted, rejected = validate_all(proposals, nodes_by_id, wp, current_post_id=post_id)
+    # STEP 4: validate every proposal deterministically. validate_all now
+    # takes the whole ParsedPost (not just a node_id -> LinkableNode dict) -
+    # it needs the live DOM tag per node too, for the patchability checks
+    # that catch a phrase spanning an inline tag boundary (<strong>/<em>)
+    # before that ever reaches the patcher - see validator.py's
+    # _check_anchor_is_patchable.
+    accepted, rejected = validate_all(proposals, parsed, wp, current_post_id=post_id)
 
     # STEP 5: patch only what was accepted
     new_html = apply_all(parsed, accepted) if accepted else original_html
