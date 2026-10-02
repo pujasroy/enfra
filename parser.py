@@ -244,7 +244,13 @@ def _make_node(tag: Tag, node_id: str) -> LinkableNode:
         ExistingLink(node_id=node_id, anchor_text=a.get_text(), href=a.get("href", ""))
         for a in tag.find_all("a")
     ]
-    return LinkableNode(node_id=node_id, text=tag.get_text(), existing_links=existing_links)
+    # tag.name is "p", "li", "h2", "span" (for the synthetic loose-text-run
+    # wrapper from pass 3), etc. - recorded so candidates.py's context-window
+    # grouping can tell a real heading apart from everything else without
+    # re-parsing the HTML itself. See models.py's LinkableNode.tag_name.
+    return LinkableNode(
+        node_id=node_id, text=tag.get_text(), existing_links=existing_links, tag_name=tag.name,
+    )
 
 
 def parse_post(html: str) -> ParsedPost:
