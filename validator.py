@@ -18,6 +18,8 @@ from typing import Optional, Tuple, List
 
 from models import LinkProposal, ValidatedEdit, Operation, LinkableNode
 from wp_client import WordPressClient
+from patcher import phrase_is_patchable, relocate_is_patchable
+from parser import ParsedPost
 
 MIN_ANCHOR_WORDS = 1
 MAX_ANCHOR_WORDS = 8
@@ -83,6 +85,54 @@ def _check_anchor_is_real_substring(anchor: str, node_text: str):
         raise RejectionError(
             f'new_anchor_text "{anchor}" is not a verbatim substring of the node text '
             f'- likely hallucinated/paraphrased. Rejecting.'
+        )
+
+
+def _check_anchor_is_patchable(anchor: str, tag) -> None:
+    """
+    A SECOND, DIFFERENT check from _check_anchor_is_real_substring above,
+    and both are required - one does not imply the other.
+    _check_anchor_is_real_substring tests against node.text, which is
+    tag.get_text() (parser.py) - flattened across every inline tag
+    (<strong>, <em>, ...) inside the node. patcher.py's actual phrase
+    search (_wrap_first_occurrence_in_link / _relocate_anchor) can only
+    ever find a phrase that sits, uninterrupted, inside ONE real text
+    fragment - it never stitches text across a tag boundary. So a phrase
+    like "SEO tools" can be a perfectly valid substring of the flattened
+    node text while not existing anywhere the patcher can actually find
+    it, whenever an inline tag splits it in two (e.g.
+    `<strong>SEO</strong> tools`). Without this check, that proposal
+    would sail through validation and then crash patcher.py for real,
+    instead of being rejected here, cleanly, like every other bad
+    proposal.
+    """
+    if not phrase_is_patchable(tag, anchor):
+        raise RejectionError(
+            f'new_anchor_text "{anchor}" is a substring of the node\'s flattened text, '
+            f'but does not exist as one unbroken run of real text (it likely spans '
+            f'across an inline tag like <strong>/<em>, or its own link, which the '
+            f'patcher cannot search across). Rejecting - this would have crashed the '
+            f'patcher rather than applying cleanly.'
+        )
+
+
+def _check_relocation_is_patchable(tag, old_anchor_text: str, old_href: str, new_anchor_text: str) -> None:
+    """
+    Same idea as _check_anchor_is_patchable, but for STRING_REPLACE /
+    URL_STRING_REPLACE, which are routed through _relocate_anchor rather
+    than _wrap_first_occurrence_in_link directly. _relocate_anchor
+    unwraps the OLD anchor before searching for the new one, which can
+    merge text across what used to be the old anchor's boundary - so
+    this has to simulate that same unwrap first (relocate_is_patchable
+    does this on a disposable scratch copy) rather than just checking
+    the tag's current, still-linked state.
+    """
+    if not relocate_is_patchable(tag, old_anchor_text, old_href, new_anchor_text):
+        raise RejectionError(
+            f'new_anchor_text "{new_anchor_text}" cannot be relocated onto - after '
+            f'unwrapping the existing anchor "{old_anchor_text}", it does not exist as '
+            f'one unbroken run of real text (likely spans an inline tag boundary). '
+            f'Rejecting - this would have crashed the patcher rather than applying cleanly.'
         )
 
 
@@ -175,11 +225,21 @@ def validate_proposal(
     node: LinkableNode,
     wp: WordPressClient,
     current_post_id: int,
+    tag,
 ) -> ValidatedEdit:
     """
     Raises RejectionError if the proposal fails any check.
     Returns a ValidatedEdit (with a REAL href resolved from WordPress) if it
     passes everything.
+
+    `tag` is the live DOM element for this node (from ParsedPost.tag_for) -
+    a new dependency this function didn't used to have. It exists ONLY so
+    the patchability checks below (_check_anchor_is_patchable /
+    _check_relocation_is_patchable) can confirm a phrase is actually
+    locatable by patcher.py's real search logic, not just a substring of
+    the flattened node.text - see those functions' docstrings for the
+    inline-tag-boundary case this catches. Nothing else in this function
+    reads or mutates `tag`.
     """
     op = proposal.operation
 
@@ -208,6 +268,10 @@ def validate_proposal(
         # the one place GENERATED_INJECTION still has to prove something
         # real exists in the node.
         _check_plain_text_is_real_substring(proposal.existing_plain_text, node.text)
+        # patcher.py's GENERATED_INJECTION branch searches for THIS phrase
+        # (not the generated display text) via _wrap_first_occurrence_in_link -
+        # so this is the one that needs the patchability check, not anchor_text.
+        _check_anchor_is_patchable(proposal.existing_plain_text, tag)
         match_text, match_href = proposal.existing_plain_text, None
     elif op in (Operation.URL_REPLACE, Operation.STRING_REPLACE,
                 Operation.URL_STRING_REPLACE, Operation.REMOVE_LINK,
@@ -219,8 +283,18 @@ def validate_proposal(
         # requirement that the link being replaced is real.
         _check_existing_link_matches(proposal, node)
         match_text, match_href = proposal.existing_anchor_text, proposal.existing_href
+        if op in (Operation.STRING_REPLACE, Operation.URL_STRING_REPLACE):
+            # These two are the ones routed through _relocate_anchor
+            # (unwrap old anchor, then search for the new one) - URL_REPLACE
+            # never touches the anchor text, REMOVE_LINK just unwraps with
+            # no search, and GENERATED_REPLACE retexts the same <a> in
+            # place with no search either (see patcher.py's comment on
+            # why GENERATED_REPLACE is deliberately NOT routed this way).
+            _check_relocation_is_patchable(tag, proposal.existing_anchor_text, proposal.existing_href, anchor_text)
     else:
-        # Plain INJECTION - nothing existing to point at yet.
+        # Plain INJECTION - nothing existing to point at yet. patcher.py
+        # searches for anchor_text itself here.
+        _check_anchor_is_patchable(anchor_text, tag)
         match_text, match_href = None, None
 
     # --- REMOVE_LINK has no target at all - it's just deleting a dead
@@ -260,7 +334,7 @@ def validate_proposal(
 
 def validate_all(
     proposals: List[LinkProposal],
-    nodes_by_id: dict,
+    parsed: ParsedPost,
     wp: WordPressClient,
     current_post_id: int,
 ) -> Tuple[List[ValidatedEdit], List[Tuple[LinkProposal, str]]]:
@@ -268,6 +342,12 @@ def validate_all(
     Batch entrypoint used by the pipeline. Returns (accepted, rejected)
     so the caller can log/show rejections instead of just dropping them
     silently - that log is your early-warning system for prompt drift.
+
+    Takes the whole ParsedPost now (used to be just a node_id -> LinkableNode
+    dict) - validate_proposal() needs the live DOM tag per node too, for the
+    patchability checks (see _check_anchor_is_patchable's docstring), and
+    ParsedPost is what can hand out both the LinkableNode (.node()) and the
+    tag (.tag_for()) for a given node_id.
 
     This is also where the cross-node dedup cap lives (see
     MAX_LINKS_PER_TARGET_PER_RUN above): it's enforced HERE, not inside
@@ -286,8 +366,10 @@ def validate_all(
     links_used_per_target = {}
 
     for p in proposals:
-        node = nodes_by_id.get(p.node_id)
-        if node is None:
+        try:
+            node = parsed.node(p.node_id)
+            tag = parsed.tag_for(p.node_id)
+        except KeyError:
             rejected.append((p, f"Unknown node_id {p.node_id}"))
             continue
 
@@ -313,7 +395,7 @@ def validate_all(
                 continue
 
         try:
-            edit = validate_proposal(p, node, wp, current_post_id)
+            edit = validate_proposal(p, node, wp, current_post_id, tag)
             accepted.append(edit)
             links_used_per_node[p.node_id] = links_used_per_node.get(p.node_id, 0) + 1
             if p.operation in _OPS_WITH_TARGET and p.target_post_id is not None:
