@@ -36,11 +36,30 @@ import json
 import os
 from typing import Dict
 
-from fastapi import FastAPI, HTTPException, Query
+import math
+
+from fastapi import FastAPI, HTTPException, Query, Response
+from bs4 import BeautifulSoup
 import uvicorn
 
 SEED_PATH = os.path.join(os.path.dirname(__file__), "wp_seed_data.json")
 STATE_PATH = os.path.join(os.path.dirname(__file__), "wp_live_state.json")
+
+EXCERPT_LENGTH = 200
+
+
+def _make_excerpt(content_raw: str, length: int = EXCERPT_LENGTH) -> str:
+    """
+    Real WordPress auto-generates excerpt.rendered from a post's content
+    when no manual excerpt is set - this stand-in does the same thing, so
+    wp_client.list_candidate_pages() has something real to strip and pass
+    along (see wp_client.py's _plain_excerpt / models.py's Candidate.excerpt).
+    Plain-text truncation of the raw HTML content, not the HTML itself.
+    """
+    text = BeautifulSoup(content_raw, "html.parser").get_text(" ", strip=True)
+    if len(text) <= length:
+        return text
+    return text[:length].rsplit(" ", 1)[0] + "..."
 
 
 def _load_state() -> Dict[int, Dict]:
@@ -78,6 +97,7 @@ def _post_response(p: Dict) -> Dict:
         "status": p.get("status", "publish"),
         "title": {"rendered": p["title"]},
         "content": {"raw": p["content_raw"], "rendered": p["content_raw"]},
+        "excerpt": {"rendered": p.get("excerpt") or _make_excerpt(p["content_raw"])},
     }
 
 
@@ -107,8 +127,28 @@ def update_post(post_id: int, body: Dict):
 
 
 @app.get("/wp-json/wp/v2/posts")
-def list_posts(per_page: int = Query(default=10)):
-    return [_post_response(p) for p in list(posts_by_id.values())[:per_page]]
+def list_posts(response: Response, per_page: int = Query(default=10), page: int = Query(default=1)):
+    """
+    Real WordPress paginates (per_page capped at 100 server-side) and
+    reports X-WP-TotalPages so a client knows when to stop - see
+    wp_client.py's list_candidate_pages() docstring for why that matters
+    once a site has more posts than fit in one page. This stand-in now
+    mirrors both of those so pagination can actually be exercised against
+    it, instead of only against real WordPress.
+    """
+    per_page = min(per_page, 100)
+    all_posts = list(posts_by_id.values())
+    total_pages = max(1, math.ceil(len(all_posts) / per_page))
+    if page > total_pages:
+        # Matches real WordPress's rest_post_invalid_page_number behavior -
+        # the client's pagination loop treats this as "no more pages",
+        # not an error.
+        raise HTTPException(status_code=400, detail="rest_post_invalid_page_number")
+
+    response.headers["X-WP-TotalPages"] = str(total_pages)
+    response.headers["X-WP-Total"] = str(len(all_posts))
+    start = (page - 1) * per_page
+    return [_post_response(p) for p in all_posts[start : start + per_page]]
 
 
 @app.get("/wp-json/wp/v2/posts/{post_id}/revisions")
