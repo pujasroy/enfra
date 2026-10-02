@@ -40,7 +40,7 @@ import os
 import time
 import random
 import json
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from google import genai
 from google.genai import types, errors
@@ -98,9 +98,23 @@ GEMINI_FALLBACK_MODELS = [
 BATCH_SYSTEM_PROMPT = """You are an internal-linking assistant for a WordPress blog.
 You will be given MULTIPLE nodes at once, each one a separate paragraph/
 list-item/heading from the same post, clearly separated by a
-"--- NODE <id> ---" header. Treat each node's TEXT and EXISTING LINKS
-completely independently - what's in one node's block has nothing to do
-with any other node's block.
+"--- NODE <id> ---" header.
+
+Each node block's TEXT and EXISTING LINKS are the ONLY things you are
+allowed to edit for that node - an edit's node_id, new_anchor_text,
+existing_anchor_text, existing_href, and existing_plain_text must all come
+from THAT node's own TEXT/EXISTING LINKS, never from another node's block.
+
+Some node blocks also include a CONTEXT section - the plain text of the
+paragraph(s) immediately before and/or after this node in the actual post.
+CONTEXT is background ONLY, to help you judge whether a link truly fits
+here (e.g. whether the surrounding discussion is still about the same
+topic as an existing link's target, or whether a candidate page is
+actually relevant to what this whole section is about, not just this one
+sentence in isolation). NEVER source new_anchor_text, existing_anchor_text,
+or existing_plain_text from CONTEXT text - those must always be verbatim
+substrings of that node's own TEXT. CONTEXT exists to inform your judgment
+about THIS node's own edit, not to hand you extra text to edit.
 
 The candidate pages (the real pages you may link to) may appear in one of
 two layouts, depending on the request: either ONE shared "CANDIDATE
@@ -108,7 +122,18 @@ PAGES" list before all the node blocks (meaning that exact same list of
 pages applies to every node below it), or a separate "CANDIDATE PAGES FOR
 THIS NODE" list inside each individual node's own block. Either way, the
 rule is the same: only ever pick a target_post_id that appears in a
-candidate list actually shown to you.
+candidate list actually shown to you. Each candidate page is shown with
+its title AND a short excerpt of what it CURRENTLY actually says - use
+the excerpt, not just the title, to judge real topical fit: a page's
+title can be stale or generic (a page titled "SEO Tools" may have been
+rewritten since and now be about something else entirely), so the excerpt
+is the more reliable signal of what a reader would actually find there.
+This also applies to an EXISTING link already in a node: if that
+node's own EXISTING LINKS entry names a target whose current excerpt no
+longer matches the surrounding text (see CONTEXT above), treat it the same
+as any other stale link worth fixing with STRING_REPLACE/URL_REPLACE/
+URL_STRING_REPLACE - don't assume an existing link is still a good fit
+just because it's already there.
 
 For each node, you may propose AT MOST ONE link edit, chosen from these six
 operations: URL_REPLACE, STRING_REPLACE, URL_STRING_REPLACE, INJECTION,
@@ -176,11 +201,19 @@ def _candidates_key(candidates: List[Candidate]) -> tuple:
     return tuple(sorted((c.target_post_id, c.title, c.url) for c in candidates))
 
 
-def build_batch_user_prompt(nodes_and_candidates: List[Tuple[LinkableNode, List[Candidate]]]) -> str:
+_CONTEXT_CHARS = 400  # cap per neighbor, so context doesn't balloon the prompt
+
+
+def build_batch_user_prompt(
+    nodes_and_candidates: List[Tuple[LinkableNode, List[Candidate]]],
+    all_nodes_in_order: Optional[List[LinkableNode]] = None,
+) -> str:
     """
-    One prompt covering several nodes at once. Still never includes the
-    full post HTML or any node's surrounding context - just each node's
-    own isolated text block, one after another.
+    One prompt covering several nodes at once. Never includes the full
+    post HTML, but DOES optionally include a bit of surrounding-paragraph
+    CONTEXT per node (see all_nodes_in_order below) - just enough for the
+    model to judge topical fit, not enough to tempt it into editing
+    anything outside that node's own TEXT.
 
     TOKEN-BUDGET NOTE: pipeline.py always hands every node in a batch the
     SAME candidate list (get_all_candidates() is computed once per post,
@@ -196,6 +229,15 @@ def build_batch_user_prompt(nodes_and_candidates: List[Tuple[LinkableNode, List[
     doesn't rule it out) does it fall back to the old per-node listing -
     so nothing breaks for a caller that legitimately does need per-node
     candidates.
+
+    all_nodes_in_order: the FULL, document-order list of every LinkableNode
+    in the post (parsed.nodes), used ONLY to look up a node's immediate
+    neighbors for the CONTEXT block below - it does not have to be (and
+    usually isn't) the same list as nodes_and_candidates, since a node with
+    a dead link or no candidates never reaches this function at all but can
+    still be perfectly good CONTEXT for its neighbor. Optional and backward
+    compatible: omitting it (existing callers, existing tests) just means
+    no CONTEXT lines get added - identical output to before this was added.
     """
     lines: List[str] = []
 
@@ -204,27 +246,75 @@ def build_batch_user_prompt(nodes_and_candidates: List[Tuple[LinkableNode, List[
         nodes_and_candidates[0][1] if len(candidate_keys) == 1 and nodes_and_candidates else None
     )
 
+    def _format_candidate(c: Candidate) -> str:
+        excerpt = f' excerpt="{c.excerpt}"' if c.excerpt else ""
+        return f'  - target_post_id={c.target_post_id} title="{c.title}"{excerpt}'
+
     if shared_candidates is not None:
         lines.append("CANDIDATE PAGES (same list applies to every node below - pick target_post_id from here only):")
         for c in shared_candidates:
-            lines.append(f'  - target_post_id={c.target_post_id} title="{c.title}"')
+            lines.append(_format_candidate(c))
         lines.append("")
+
+    # Lookup so an EXISTING link's href can be resolved back to what that
+    # target page CURRENTLY says (title + excerpt) - without this, the
+    # model can only see the raw href for an existing link and has no way
+    # to judge whether it's still a good fit (see BATCH_SYSTEM_PROMPT's
+    # instruction to treat a stale existing link like any other fixable
+    # one). Built from whichever candidate list applies; only ever
+    # resolves internal links that are actually in our own candidate pool -
+    # an external link, or one pointing at a page outside the pool, is
+    # left as anchor_text/href only, same as before.
+    def _candidates_by_url(candidates: List[Candidate]) -> Dict[str, Candidate]:
+        return {c.url: c for c in candidates}
+
+    node_index = (
+        {n.node_id: i for i, n in enumerate(all_nodes_in_order)}
+        if all_nodes_in_order is not None
+        else {}
+    )
 
     for node, candidates in nodes_and_candidates:
         lines.append(f"--- NODE {node.node_id} ---")
+
+        if all_nodes_in_order is not None and node.node_id in node_index:
+            idx = node_index[node.node_id]
+            context_parts = []
+            if idx > 0:
+                prev_text = all_nodes_in_order[idx - 1].text.strip()
+                if prev_text:
+                    context_parts.append(f'PRECEDING: "{prev_text[:_CONTEXT_CHARS]}"')
+            if idx < len(all_nodes_in_order) - 1:
+                next_text = all_nodes_in_order[idx + 1].text.strip()
+                if next_text:
+                    context_parts.append(f'FOLLOWING: "{next_text[:_CONTEXT_CHARS]}"')
+            if context_parts:
+                lines.append("CONTEXT (surrounding paragraphs - background only, never a source of anchor text):")
+                for part in context_parts:
+                    lines.append(f"  {part}")
+
         lines.append(f'TEXT: "{node.text}"')
 
+        by_url = _candidates_by_url(shared_candidates if shared_candidates is not None else candidates)
         if node.existing_links:
             lines.append("EXISTING LINKS IN THIS TEXT:")
             for l in node.existing_links:
-                lines.append(f'  - anchor_text="{l.anchor_text}" href="{l.href}"')
+                target = by_url.get(l.href)
+                if target is not None:
+                    excerpt = f' current_excerpt="{target.excerpt}"' if target.excerpt else ""
+                    lines.append(
+                        f'  - anchor_text="{l.anchor_text}" href="{l.href}" '
+                        f'current_title="{target.title}"{excerpt}'
+                    )
+                else:
+                    lines.append(f'  - anchor_text="{l.anchor_text}" href="{l.href}"')
         else:
             lines.append("EXISTING LINKS IN THIS TEXT: none")
 
         if shared_candidates is None:
             lines.append("CANDIDATE PAGES FOR THIS NODE (pick target_post_id from here only):")
             for c in candidates:
-                lines.append(f'  - target_post_id={c.target_post_id} title="{c.title}"')
+                lines.append(_format_candidate(c))
         lines.append("")
 
     return "\n".join(lines)
@@ -304,25 +394,49 @@ _QUOTA_RETRY_SECONDS = 20
 _FALLBACK_MAX_ATTEMPTS = 2
 
 
+def _is_quota_error(e: errors.ClientError) -> bool:
+    return getattr(e, "code", None) == 429 or "RESOURCE_EXHAUSTED" in str(e)
+
+
+def _is_daily_quota_error(e: errors.ClientError) -> bool:
+    """
+    Google's free tier has (at least) two very differently-shaped 429
+    buckets: a per-MINUTE rate limit, which genuinely clears up in a few
+    seconds, and a per-DAY cap - seen for real as low as 20 requests/day
+    for some models - which will NOT clear up no matter how long
+    _call_model_with_retry waits between attempts within the same run.
+    Google names which bucket was hit in the error body's quotaId (e.g.
+    "GenerateRequestsPerDayPerProjectPerModel-FreeTier"); "PerDay"
+    appearing there is the signal to stop wasting time retrying THIS model
+    and go straight to a fallback model instead (see _call_with_retry).
+    """
+    return "PerDay" in str(e)
+
+
 def _call_model_with_retry(client, model: str, user_prompt: str, system_prompt: str, response_schema, max_attempts: int):
     """
-    Retries ONE specific model against the two known-transient Gemini
-    failure modes:
+    Retries ONE specific model against the known-transient Gemini failure
+    modes:
 
       - errors.ServerError (503 UNAVAILABLE): the API is temporarily
         overloaded. Retries up to max_attempts times with exponential
         backoff (3s, 6s, 12s, ...) plus a little jitter, so a run doesn't
         keep re-hitting the API at the exact same moment a capacity spike
         is happening.
-      - errors.ClientError with a 429 RESOURCE_EXHAUSTED body (free-tier
-        requests-per-minute quota hit): retries up to _MAX_QUOTA_ATTEMPTS
-        times, waiting _QUOTA_RETRY_SECONDS between tries - enough for
-        the rolling per-minute window to have room again, without
-        stalling a whole minute on every single call.
+      - errors.ClientError with a 429 RESOURCE_EXHAUSTED body, PER-MINUTE
+        variant (free-tier requests-per-minute quota hit): retries up to
+        _MAX_QUOTA_ATTEMPTS times, waiting _QUOTA_RETRY_SECONDS between
+        tries - enough for the rolling per-minute window to have room
+        again, without stalling a whole minute on every single call.
+      - errors.ClientError with a 429 RESOURCE_EXHAUSTED body, PER-DAY
+        variant: raises IMMEDIATELY, no retry at all - see
+        _is_daily_quota_error's docstring for why waiting here is pure
+        wasted time. _call_with_retry is what actually handles this case,
+        by moving on to a fallback model rather than by waiting.
 
     Any other error (bad key, bad schema, a 404 for a deprecated model,
     a non-quota 4xx) still raises immediately - we only special-case
-    these two known-transient shapes, not every exception.
+    these known-transient shapes, not every exception.
     """
     last_error = None
     server_error_attempt = 0
@@ -348,10 +462,11 @@ def _call_model_with_retry(client, model: str, user_prompt: str, system_prompt: 
             jitter = random.uniform(0, 1)
             time.sleep(backoff + jitter)
         except errors.ClientError as e:
-            is_quota_error = getattr(e, "code", None) == 429 or "RESOURCE_EXHAUSTED" in str(e)
-            if not is_quota_error:
+            if not _is_quota_error(e):
                 raise
             last_error = e
+            if _is_daily_quota_error(e):
+                raise
             quota_attempt += 1
             if quota_attempt >= _MAX_QUOTA_ATTEMPTS:
                 raise
@@ -361,16 +476,25 @@ def _call_model_with_retry(client, model: str, user_prompt: str, system_prompt: 
 def _call_with_retry(user_prompt: str, system_prompt: str, response_schema):
     """
     Tries GEMINI_MODEL first, with its full retry budget (_MAX_ATTEMPTS
-    for 503s, _MAX_QUOTA_ATTEMPTS for 429s - see _call_model_with_retry).
+    for 503s, _MAX_QUOTA_ATTEMPTS for per-minute 429s, zero extra attempts
+    for a per-day 429 - see _call_model_with_retry).
 
-    If it's STILL failing with a 503 after using that whole budget - i.e.
-    this isn't a brief blip, the model is genuinely down/overloaded right
-    now - and GEMINI_FALLBACK_MODELS lists any other model names, each one
-    is tried in turn with a smaller retry budget (_FALLBACK_MAX_ATTEMPTS),
-    stopping at the first one that succeeds. A 429 quota error does NOT
-    trigger fallback - switching models doesn't fix "you've made too many
-    requests this minute" on the same API key/project, so that still just
-    raises after its own retries are exhausted.
+    If GEMINI_MODEL is still failing after that - a 503 that hasn't
+    cleared, a per-minute 429 that hasn't cleared, OR a per-day 429 (which
+    by definition never will, today) - and GEMINI_FALLBACK_MODELS lists
+    any other model names, each one is tried in turn with a smaller retry
+    budget (_FALLBACK_MAX_ATTEMPTS), stopping at the first one that
+    succeeds.
+
+    A 429 quota DOES now trigger fallback, same as a 503 - this used to
+    assume switching models couldn't help ("you've made too many requests
+    this minute, on the same key/project"), but real usage proved that
+    wrong: Google's free-tier quotas are commonly scoped PER MODEL (see
+    the quotaId shape in _is_daily_quota_error), so a completely different
+    model name can have its own, entirely separate, unexhausted daily
+    allowance - which is exactly how the primary/fallback split already
+    behaves for a 503 today. Only a non-quota ClientError (bad key, bad
+    schema) is still never worth a fallback and keeps raising immediately.
 
     If there are no fallback models configured (the default), behavior is
     identical to before: the primary model's error is what gets raised.
@@ -380,13 +504,18 @@ def _call_with_retry(user_prompt: str, system_prompt: str, response_schema):
         return _call_model_with_retry(
             client, GEMINI_MODEL, user_prompt, system_prompt, response_schema, _MAX_ATTEMPTS
         )
-    except errors.ServerError as primary_error:
+    except (errors.ServerError, errors.ClientError) as primary_error:
+        if isinstance(primary_error, errors.ClientError) and not _is_quota_error(primary_error):
+            raise  # a non-quota 4xx (bad key, bad schema) - never worth a fallback model
+
         if not GEMINI_FALLBACK_MODELS:
             raise
-        print(
-            f"'{GEMINI_MODEL}' is still unavailable after retrying - "
-            f"trying fallback model(s): {', '.join(GEMINI_FALLBACK_MODELS)}"
+
+        reason = (
+            "is still unavailable after retrying" if isinstance(primary_error, errors.ServerError)
+            else "has hit its quota"
         )
+        print(f"'{GEMINI_MODEL}' {reason} - trying fallback model(s): {', '.join(GEMINI_FALLBACK_MODELS)}")
         last_error = primary_error
         for fallback_model in GEMINI_FALLBACK_MODELS:
             try:
@@ -395,7 +524,9 @@ def _call_with_retry(user_prompt: str, system_prompt: str, response_schema):
                     client, fallback_model, user_prompt, system_prompt, response_schema,
                     _FALLBACK_MAX_ATTEMPTS,
                 )
-            except errors.ServerError as e:
+            except (errors.ServerError, errors.ClientError) as e:
+                if isinstance(e, errors.ClientError) and not _is_quota_error(e):
+                    raise
                 last_error = e
                 continue
         raise last_error
@@ -403,6 +534,7 @@ def _call_with_retry(user_prompt: str, system_prompt: str, response_schema):
 
 def propose_edits_for_nodes_batch(
     nodes_and_candidates: List[Tuple[LinkableNode, List[Candidate]]],
+    all_nodes_in_order: Optional[List[LinkableNode]] = None,
     return_debug: bool = False,
 ):
     """
@@ -412,6 +544,11 @@ def propose_edits_for_nodes_batch(
     JSON array of proposals: one entry per node Gemini decided to edit,
     and it may return fewer entries than nodes if some had nothing worth
     linking (see BATCH_SYSTEM_PROMPT).
+
+    all_nodes_in_order: passed straight through to build_batch_user_prompt
+    to build each node's CONTEXT block (see that function's docstring) -
+    optional, so existing callers that don't have/need it keep working
+    unchanged.
 
     response_schema=list[LinkProposal] here - note this is the REAL
     LinkProposal from models.py directly, no wrapper needed. "An
@@ -438,7 +575,7 @@ def propose_edits_for_nodes_batch(
         f"Calling Gemini with {len(nodes_and_candidates)} node(s) in a single "
         f"request - this can take a while for a full post, please wait..."
     )
-    user_prompt = build_batch_user_prompt(nodes_and_candidates)
+    user_prompt = build_batch_user_prompt(nodes_and_candidates, all_nodes_in_order=all_nodes_in_order)
     response = _call_with_retry(user_prompt, BATCH_SYSTEM_PROMPT, list[LinkProposal])
     print("Gemini responded.")
 
