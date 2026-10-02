@@ -222,10 +222,15 @@ def refresh_internal_links(
     # nodes a post has.
     nodes_needing_llm: List[Tuple] = []
     for node in parsed.nodes:
+        # all_nodes_in_order=parsed.nodes is passed to EVERY get_candidates()
+        # call below (not just the LLM path) so its context-window
+        # retrieval (see candidates.py docstring point 4) benefits the
+        # deterministic dead-link repair path too - a dead link's own node
+        # text deserves the same widened query as any other node's.
         broken = find_broken_links(node, wp, site_domain)
         if broken:
             # Deterministic path - no LLM call for this node at all.
-            similarity_ranked = get_candidates(node, wp, page_titles)
+            similarity_ranked = get_candidates(node, wp, page_titles, all_nodes_in_order=parsed.nodes)
             for broken_link in broken:
                 fix = build_fix_for_broken_link(node, broken_link, similarity_ranked)
                 if fix is not None:
@@ -236,8 +241,11 @@ def refresh_internal_links(
         # all_candidates list (the original behavior). At/above it, each
         # node gets its OWN similarity+lexical shortlist - necessarily
         # different per node, since get_candidates() scores against that
-        # node's specific text.
-        node_candidates = get_candidates(node, wp, page_titles) if use_filtered_candidates else all_candidates
+        # node's specific (context-widened) text.
+        node_candidates = (
+            get_candidates(node, wp, page_titles, all_nodes_in_order=parsed.nodes)
+            if use_filtered_candidates else all_candidates
+        )
         if not node_candidates:
             continue
         nodes_needing_llm.append((node, node_candidates))
