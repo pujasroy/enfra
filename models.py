@@ -32,6 +32,8 @@ class Operation(str, Enum):
     left to replace it with? None of the four original ops fit - they all
     assume you're pointing at a real target. REMOVE_LINK covers that gap:
     unwrap the <a>, keep the text, drop the dead link.
+    ("URL replace" and "string same and URL replace" are the same thing:
+    the anchor text staying identical IS a URL_REPLACE.)
 
     GENERATED_REPLACE and GENERATED_INJECTION are a deliberate, separate
     add-on: the ONLY two operations where the FINAL anchor text is
@@ -82,6 +84,16 @@ class LinkableNode(BaseModel):
     node_id: str
     text: str                       # plain text extracted from the node
     existing_links: List[ExistingLink] = Field(default_factory=list)
+    # The DOM tag this node came from ("p", "li", "h2", ...) - set by
+    # parser.py. Optional/defaulted so every existing call site that builds
+    # a LinkableNode by hand (tests, build_training_data.py's harvesting,
+    # etc.) keeps working unchanged. Used by candidates.py's context-window
+    # grouping to know where a HEADING boundary is when it widens a node's
+    # retrieval query to include its immediate neighbors - see that file's
+    # _context_window_text() for why that matters. Not used anywhere in the
+    # validator/patcher - the LLM still only ever edits the one node_id this
+    # was already identified by, regardless of tag_name.
+    tag_name: Optional[str] = None
 
 
 class Candidate(BaseModel):
@@ -96,6 +108,20 @@ class Candidate(BaseModel):
     url: str                        # kept here for our own bookkeeping/logging,
                                      # but the LLM's OUTPUT never contains a url -
                                      # see LinkProposal below.
+    excerpt: str = ""                # short plain-text summary of the CURRENT
+                                     # content of this page (WordPress's own
+                                     # excerpt, stripped of HTML) - added so the
+                                     # LLM can judge topical fit against what a
+                                     # candidate page actually says right now,
+                                     # not just guess from its title. Title
+                                     # alone can't tell "10 SEO Tips" apart from
+                                     # a page that's since been rewritten into a
+                                     # pricing page but kept the same title -
+                                     # see the "stale existing link" edge case
+                                     # discussed for link_health.py. Optional
+                                     # (defaults to "") so a source that can't
+                                     # supply one (a bare title/url list) still
+                                     # produces a valid Candidate.
 
 
 class LinkProposal(BaseModel):
