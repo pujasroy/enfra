@@ -49,6 +49,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import time
 import urllib.robotparser
 from typing import List, Dict, Optional, Tuple
@@ -113,6 +114,33 @@ REQUIRED_PATH_PREFIX = {
 # genuine single paragraph, so it's excluded from training entirely
 # rather than teaching the model on garbage multi-topic blobs.
 MAX_NODE_CHARS_FOR_TRAINING = 800
+
+# Two more non-paragraph patterns, confirmed on a real run (1399 rows):
+# a "Written by: ... Edited By: ..." byline block (96 rows, 6.9%) and a
+# short breadcrumb/category-tag list like "SEO Events | Career Growth |
+# Moz News" (varies per post for category/author, so - unlike the nav
+# menu boilerplate filter below - these don't repeat identically across
+# posts and slip past that dedup check).
+_MAX_TAG_LIST_SEGMENT_CHARS = 40
+_MAX_TAG_LIST_TOTAL_CHARS = 150
+
+
+def _is_byline(text: str) -> bool:
+    return text.strip().lower().startswith("written by")
+
+
+def _is_tag_list(text: str) -> bool:
+    """True for a short breadcrumb/category-tag list - real paragraphs
+    end in sentence punctuation (., !, ?); a list of tags doesn't."""
+    if len(text) > _MAX_TAG_LIST_TOTAL_CHARS:
+        return False
+    if text.rstrip().endswith((".", "!", "?")):
+        return False
+    segments = [s.strip() for s in re.split(r"[\n|]+", text) if s.strip()]
+    if len(segments) < 2:
+        return False
+    return all(len(seg) <= _MAX_TAG_LIST_SEGMENT_CHARS for seg in segments)
+
 
 MAX_POSTS_PER_DOMAIN = 15      # keep it small - this is a starter dataset, not a scrape farm
 # When a domain has a REQUIRED_PATH_PREFIX filter, most sitemap entries
@@ -411,6 +439,7 @@ def harvest_positive_pairs(domain: str) -> List[Dict]:
     # URLs it showed up on - see the boilerplate filter below for why.
     node_text_seen_on: Dict[str, set] = {}
     oversized_nodes_skipped = 0
+    byline_or_taglist_skipped = 0
 
     for url in post_urls:
         html = _get(url)
@@ -430,6 +459,14 @@ def harvest_positive_pairs(domain: str) -> List[Dict]:
             # its links, rather than training on a mislabeled mega-blob.
             if len(node_text) > MAX_NODE_CHARS_FOR_TRAINING:
                 oversized_nodes_skipped += 1
+                continue
+
+            # See _is_byline/_is_tag_list above - byline blocks and
+            # breadcrumb/category lists, same category of problem as the
+            # nav boilerplate filter below, just varying enough per-post
+            # (different author/category each time) to dodge that check.
+            if _is_byline(node_text) or _is_tag_list(node_text):
+                byline_or_taglist_skipped += 1
                 continue
 
             for link in node.existing_links:
@@ -476,6 +513,8 @@ def harvest_positive_pairs(domain: str) -> List[Dict]:
     if oversized_nodes_skipped:
         print(f"  skipped {oversized_nodes_skipped} oversized node(s) (>{MAX_NODE_CHARS_FOR_TRAINING} chars - "
               f"merged containers, not real single paragraphs)")
+    if byline_or_taglist_skipped:
+        print(f"  skipped {byline_or_taglist_skipped} byline/tag-list node(s) (page chrome, not real paragraphs)")
 
     # parser.py has no concept of "article body" vs. "shared page
     # template" - it extracts every text node with links, including the
