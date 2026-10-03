@@ -45,11 +45,13 @@ in a network-restricted sandbox):
 """
 
 from __future__ import annotations
+import hashlib
 import json
+import os
 import random
 import time
 import urllib.robotparser
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -75,11 +77,50 @@ from parser import parse_post, TEXT_TAGS
 SEED_DOMAINS = [
     "https://enfra.ai",
     "https://backlinko.com",
-    "https://ahrefs.com/blog",
     "https://moz.com/blog",
+    # ahrefs.com/blog removed - its sitemap doesn't expose a "blog"-named
+    # sub-sitemap, so harvesting it pulled in /academy/ course pages
+    # instead of actual blog posts (confirmed in a real run: 2682 of
+    # 14524 rows came from /academy/, none from an actual blog post).
 ]
 
+# Some domains' sitemaps mix real blog articles in with other page types
+# (landing pages, the homepage, a bare section index) under the SAME
+# sub-sitemap - e.g. enfra.ai's post-sitemap.xml returned the homepage
+# and several /use-cases/ pages, not just /blog/<slug> articles. For any
+# domain listed here, a resolved URL is kept only if its path starts with
+# this prefix (and isn't just the bare index page or a sitemap artifact
+# page like "/blog/sitemap.html"). Domains not listed here (backlinko.com,
+# moz.com/blog) already resolved to real post URLs without this, so they
+# are left unrestricted.
+REQUIRED_PATH_PREFIX = {
+    "https://enfra.ai": "/blog/",
+}
+
+# Real-world safety valve, NOT the same thing as MIN_NODE_CHARS_TO_LABEL
+# in label_eval_cases.py. parser.py's "leaf <div>" pass (see its own
+# module docstring) assumes a <div> with no NESTED BLOCK-LEVEL tag inside
+# it is a single paragraph substitute - true for most WordPress themes,
+# but some real sites (confirmed on Moz's blog theme) put an entire
+# article body PLUS trailing modules (a "Read Next" sidebar, an author
+# bio block, a newsletter signup prompt) all as loose text/inline tags
+# inside ONE wrapping div, with no nested <p>/<div> to trip that check.
+# The result is one "node" whose text is actually several unrelated
+# chunks of a page glued together - confirmed on a real run: average
+# node length was 7699 chars (max 25341) when this cap was absent, vs.
+# a real paragraph running a few hundred chars at most. Any node over
+# this cap is almost certainly one of these merged containers, not a
+# genuine single paragraph, so it's excluded from training entirely
+# rather than teaching the model on garbage multi-topic blobs.
+MAX_NODE_CHARS_FOR_TRAINING = 800
+
 MAX_POSTS_PER_DOMAIN = 15      # keep it small - this is a starter dataset, not a scrape farm
+# When a domain has a REQUIRED_PATH_PREFIX filter, most sitemap entries
+# get discarded, so we need to look at a much bigger raw pool before
+# truncating to MAX_POSTS_PER_DOMAIN - otherwise the filter has nothing
+# left to keep. Uses this instead of MAX_POSTS_PER_DOMAIN when resolving
+# the sitemap for a filtered domain.
+SITEMAP_POOL_SIZE_FOR_FILTERED_DOMAIN = 300
 REQUEST_DELAY_SECONDS = 1.5    # be a polite, slow visitor
 OUTPUT_FILE = "training_data.jsonl"
 USER_AGENT = "EnfraInternalLinkingResearchBot/0.1 (+contact: puja@enfra.ai)"
@@ -94,18 +135,39 @@ _robots_cache: Dict[str, urllib.robotparser.RobotFileParser] = {}
 
 def _is_allowed(url: str) -> bool:
     """Checks robots.txt for this domain before fetching. Skips (returns
-    False) if disallowed, or if robots.txt can't be read at all (fail safe,
-    not fail open)."""
+    False) if actually disallowed, or if robots.txt can't be verified at
+    all (fail safe, not fail open).
+
+    Fetches robots.txt with `requests` + our real HEADERS, instead of
+    letting urllib.robotparser.read() do its own request - read() uses
+    Python's default "Python-urllib/x.y" user-agent, which several
+    Cloudflare-fronted sites 403 outright. That failure used to be
+    swallowed by a bare `except Exception: return False`, which printed
+    the exact same "robots.txt disallows" message as a REAL disallow -
+    so a blocked robots.txt fetch and an actual Disallow rule were
+    indistinguishable. Now the real reason is logged, and a missing
+    robots.txt (404) is correctly treated as "everything allowed" (the
+    standard convention) rather than fail-closed.
+    """
     parsed = urlparse(url)
     root = f"{parsed.scheme}://{parsed.netloc}"
 
     if root not in _robots_cache:
+        robots_url = urljoin(root, "/robots.txt")
         rp = urllib.robotparser.RobotFileParser()
-        rp.set_url(urljoin(root, "/robots.txt"))
+        rp.set_url(robots_url)
         try:
-            rp.read()
-        except Exception:
-            return False  # can't verify -> don't fetch
+            resp = requests.get(robots_url, headers=HEADERS, timeout=10)
+            if resp.status_code == 404:
+                rp.parse([])  # no robots.txt -> nothing disallowed
+            elif resp.status_code >= 400:
+                print(f"  [robots.txt fetch returned {resp.status_code} for {robots_url} - treating as disallowed]")
+                rp.disallow_all = True
+            else:
+                rp.parse(resp.text.splitlines())
+        except Exception as e:
+            print(f"  [couldn't fetch {robots_url} ({type(e).__name__}: {e}) - treating as disallowed, fail-safe]")
+            rp.disallow_all = True
         _robots_cache[root] = rp
 
     return _robots_cache[root].can_fetch(USER_AGENT, url)
@@ -113,7 +175,30 @@ def _is_allowed(url: str) -> bool:
 
 # --- Fetching helpers ---------------------------------------------------------
 
+# On-disk cache so RE-RUNNING this script (e.g. after a code tweak like
+# adding a new field to the output, with no need for fresh web content)
+# doesn't have to re-fetch and re-sleep through every URL again. Real
+# content is fetched - and the polite REQUEST_DELAY_SECONDS sleep paid -
+# only the FIRST time a given URL is ever requested; every later run
+# reads the saved response straight off disk, instantly, with no network
+# call and no sleep at all. Delete the cache folder any time you want a
+# genuinely fresh fetch (e.g. to pick up a site's real content changes).
+CACHE_DIR = ".fetch_cache"
+
+
+def _cache_path(url: str) -> str:
+    # Hash the URL for the filename - URLs can contain characters that
+    # aren't safe/sane as a filename (?, &, very long query strings).
+    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()
+    return os.path.join(CACHE_DIR, digest + ".html")
+
+
 def _get(url: str) -> Optional[str]:
+    cache_path = _cache_path(url)
+    if os.path.exists(cache_path):
+        with open(cache_path, encoding="utf-8") as f:
+            return f.read()
+
     if not _is_allowed(url):
         print(f"  [skip - robots.txt disallows] {url}")
         return None
@@ -121,26 +206,155 @@ def _get(url: str) -> Optional[str]:
         resp = requests.get(url, headers=HEADERS, timeout=10)
         resp.raise_for_status()
         time.sleep(REQUEST_DELAY_SECONDS)
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(cache_path, "w", encoding="utf-8") as f:
+            f.write(resp.text)
         return resp.text
     except Exception as e:
+        # Sleep here too, not just on success - confirmed on a real run:
+        # Moz started returning 429 (Too Many Requests), and since this
+        # branch previously returned immediately with NO delay, every
+        # failed request was immediately followed by another request at
+        # full speed - the opposite of backing off, and likely why Moz's
+        # whole domain went from thousands of rows to zero. A server
+        # that's already rate-limiting us needs MORE space, not less.
         print(f"  [fetch failed] {url}: {e}")
+        time.sleep(REQUEST_DELAY_SECONDS)
         return None
 
 
-def _find_post_urls_from_sitemap(domain: str, limit: int) -> List[str]:
+def _get_xml_locs(xml: str) -> List[Tuple[str, Optional[str]]]:
+    """Returns (url, lastmod) pairs from a sitemap XML - lastmod is None
+    when that entry doesn't include one. Works for both a sitemap index
+    (<sitemap><loc>...) and a leaf sitemap (<url><loc>...) - both use the
+    same <loc>/<lastmod> child-tag shape, just under a different wrapper
+    tag name. The lastmod is what lets a leaf sitemap's real post URLs
+    be sorted newest-first - see _find_post_urls_from_sitemap."""
+    soup = BeautifulSoup(xml, "xml")
+    pairs = []
+    for entry in soup.find_all(["sitemap", "url"]):
+        loc = entry.find("loc")
+        if not loc or not loc.get_text().strip():
+            continue
+        lastmod_tag = entry.find("lastmod")
+        lastmod = lastmod_tag.get_text().strip() if lastmod_tag else None
+        pairs.append((loc.get_text().strip(), lastmod))
+    if pairs:
+        return pairs
+    # Fallback for malformed/unusual sitemaps with bare <loc> tags not
+    # wrapped in <sitemap>/<url> - no lastmod available, but still usable.
+    return [(loc.get_text().strip(), None) for loc in soup.find_all("loc")]
+
+
+# Most real-world /sitemap.xml files are a SITEMAP INDEX - a list of
+# OTHER sitemaps (post-sitemap.xml, page-sitemap.xml, author-sitemap.xml,
+# category-sitemap.xml, ...), not a flat list of post URLs. Treating
+# every <loc> entry in that index as if it were already a blog post (the
+# previous version of this function) means fetching an XML sitemap file
+# and running the HTML post-parser on it - which silently returns 0
+# nodes, no error, nothing obviously wrong in the output except every
+# domain mysteriously harvesting zero pairs.
+#
+# Sub-sitemap names that are very likely to contain actual blog posts.
+_POST_SITEMAP_HINTS = ("post", "blog", "article")
+# Sub-sitemap names that are very unlikely to be blog posts - skipped so
+# we don't waste fetches/parses on them even when no "post"-like sitemap
+# is found and we fall back to trying everything.
+_SKIP_SITEMAP_HINTS = (
+    "author", "category", "categorygroup", "tag", "page-sitemap",
+    "glossary", "tool-sitemap", "deal-sitemap", "topic-sitemap",
+    "product", "misc", "external", "about", "apiproduct",
+)
+
+
+# Extensions that mean "this <loc> entry is an asset, not an article
+# page" - confirmed on a real run: backlinko's own sitemap listed image
+# URLs (backlinko.com/app/uploads/.../screenshot.png) as ordinary <url>
+# entries right alongside real posts. Since MAX_POSTS_PER_DOMAIN caps how
+# many URLs we'll even try, every image URL that gets through wastes one
+# of those slots on something that will always parse to "0 nodes" -
+# which is exactly what happened: 13 of backlinko's 15 slots went to
+# images, leaving only 2 real article pages to harvest from.
+_NON_HTML_EXTENSIONS = (
+    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".bmp", ".ico",
+    ".pdf", ".doc", ".docx", ".zip", ".mp4", ".mp3", ".css", ".js",
+)
+
+
+def _looks_like_page(url: str) -> bool:
+    path = urlparse(url).path.lower()
+    return not path.endswith(_NON_HTML_EXTENSIONS)
+
+
+def _find_post_urls_from_sitemap(domain: str, limit: int, _depth: int = 0) -> List[str]:
     """
-    Tries the common sitemap.xml location. Falls back to nothing if not
-    found - a more thorough version would also try /sitemap_index.xml
-    and follow nested sitemaps, but keeping this simple on purpose.
+    Resolves a domain down to actual leaf post URLs, following a sitemap
+    index at most 2 levels deep (real sites are rarely nested deeper than
+    that) and preferring sub-sitemaps that look post/blog-related.
+
+    At depth 0, tries sitemap.xml at the exact path given (so
+    "https://ahrefs.com/blog" tries ".../blog/sitemap.xml" first, since
+    some sites publish a per-section sitemap) and falls back to the site
+    root's /sitemap.xml if that 404s or isn't found.
     """
-    sitemap_url = urljoin(domain, "/sitemap.xml")
-    xml = _get(sitemap_url)
-    if not xml:
+    if _depth == 0:
+        candidates = []
+        domain_slash = domain if domain.endswith("/") else domain + "/"
+        candidates.append(urljoin(domain_slash, "sitemap.xml"))
+        parsed = urlparse(domain)
+        root_sitemap = urljoin(f"{parsed.scheme}://{parsed.netloc}", "/sitemap.xml")
+        if root_sitemap not in candidates:
+            candidates.append(root_sitemap)
+
+        locs: List[Tuple[str, Optional[str]]] = []
+        for sitemap_url in candidates:
+            xml = _get(sitemap_url)
+            if not xml:
+                continue
+            locs = _get_xml_locs(xml)
+            if locs:
+                break
+        if not locs:
+            return []
+    else:
+        xml = _get(domain)  # `domain` holds the sub-sitemap URL at depth > 0
+        if not xml:
+            return []
+        locs = _get_xml_locs(xml)
+        if not locs:
+            return []
+
+    # Leaf sitemap (urlset) - these <loc> entries are real post/page URLs
+    # (or, per _NON_HTML_EXTENSIONS above, sometimes assets mixed in).
+    if not all(url.endswith(".xml") for url, _ in locs):
+        real_pages = [(url, lastmod) for url, lastmod in locs if _looks_like_page(url)]
+        # Newest-first, when the sitemap gives us a <lastmod> - so the
+        # MAX_POSTS_PER_DOMAIN slots we spend go to current content, not
+        # whatever arbitrary order the CMS happened to emit. Entries
+        # without a lastmod (empty string) sort last.
+        real_pages.sort(key=lambda pair: pair[1] or "", reverse=True)
+        return [url for url, _ in real_pages][:limit]
+
+    # Sitemap index - every entry is itself another sitemap. Recurse,
+    # preferring post/blog-named sitemaps and skipping ones that are
+    # clearly not posts, until we hit `limit` URLs or run out of
+    # candidates.
+    if _depth >= 2:
+        print(f"  [sitemap index nested too deep at {domain} - giving up on this branch]")
         return []
 
-    soup = BeautifulSoup(xml, "xml")
-    locs = [loc.get_text().strip() for loc in soup.find_all("loc")]
-    return locs[:limit]
+    sitemap_urls = [url for url, _ in locs]
+    preferred = [u for u in sitemap_urls if any(h in u.lower() for h in _POST_SITEMAP_HINTS)]
+    fallback = [u for u in sitemap_urls if u not in preferred and
+                not any(h in u.lower() for h in _SKIP_SITEMAP_HINTS)]
+    ordered = preferred + fallback
+
+    post_urls: List[str] = []
+    for sub_sitemap in ordered:
+        post_urls.extend(_find_post_urls_from_sitemap(sub_sitemap, limit - len(post_urls), _depth=_depth + 1))
+        if len(post_urls) >= limit:
+            break
+    return post_urls[:limit]
 
 
 def _extract_page_title(html: str) -> str:
@@ -149,6 +363,24 @@ def _extract_page_title(html: str) -> str:
         return soup.title.get_text().strip()
     h1 = soup.find("h1")
     return h1.get_text().strip() if h1 else ""
+
+
+def _url_qualifies(domain: str, url: str) -> bool:
+    """True unless this domain has a REQUIRED_PATH_PREFIX and this URL
+    fails it - e.g. for enfra.ai, keeps "/blog/some-real-post" but drops
+    the bare "/blog/" index and sitemap-artifact pages like
+    "/blog/sitemap.html"."""
+    prefix = REQUIRED_PATH_PREFIX.get(domain)
+    if not prefix:
+        return True
+    path = urlparse(url).path
+    if not path.startswith(prefix):
+        return False
+    if path.rstrip("/") == prefix.rstrip("/"):
+        return False  # just the section index, not an actual post
+    if "sitemap" in path.lower():
+        return False
+    return True
 
 
 # --- Core harvesting logic -----------------------------------------------------
@@ -160,13 +392,25 @@ def harvest_positive_pairs(domain: str) -> List[Dict]:
     (node_text, target_title, label=1) training example.
     """
     print(f"\nHarvesting: {domain}")
-    post_urls = _find_post_urls_from_sitemap(domain, MAX_POSTS_PER_DOMAIN)
+    sitemap_pool_size = (
+        SITEMAP_POOL_SIZE_FOR_FILTERED_DOMAIN if domain in REQUIRED_PATH_PREFIX else MAX_POSTS_PER_DOMAIN
+    )
+    raw_urls = _find_post_urls_from_sitemap(domain, sitemap_pool_size)
+    post_urls = [u for u in raw_urls if _url_qualifies(domain, u)][:MAX_POSTS_PER_DOMAIN]
+    if domain in REQUIRED_PATH_PREFIX:
+        dropped = len(raw_urls) - len(post_urls)
+        print(f"  {len(raw_urls)} sitemap URL(s) found, {dropped} dropped by path filter "
+              f"(require path under {REQUIRED_PATH_PREFIX[domain]!r}), {len(post_urls)} kept")
     if not post_urls:
         print("  No sitemap URLs found, skipping domain.")
         return []
 
     pairs = []
     title_cache: Dict[str, str] = {}
+    # Tracks, for every distinct node text seen on this domain, which post
+    # URLs it showed up on - see the boilerplate filter below for why.
+    node_text_seen_on: Dict[str, set] = {}
+    oversized_nodes_skipped = 0
 
     for url in post_urls:
         html = _get(url)
@@ -176,6 +420,18 @@ def harvest_positive_pairs(domain: str) -> List[Dict]:
         parsed = parse_post(html)  # <-- reusing your existing parser.py exactly as-is
 
         for node in parsed.nodes:
+            node_text = node.text.strip()
+            node_text_seen_on.setdefault(node_text, set()).add(url)
+
+            # See MAX_NODE_CHARS_FOR_TRAINING's definition - a node this
+            # long is almost certainly several unrelated chunks of the
+            # page merged together by parser.py's leaf-div heuristic, not
+            # a genuine single paragraph. Skip entirely, including all of
+            # its links, rather than training on a mislabeled mega-blob.
+            if len(node_text) > MAX_NODE_CHARS_FOR_TRAINING:
+                oversized_nodes_skipped += 1
+                continue
+
             for link in node.existing_links:
                 if not link.href or not link.anchor_text.strip():
                     continue
@@ -187,6 +443,18 @@ def harvest_positive_pairs(domain: str) -> List[Dict]:
                 if urlparse(target_url).netloc != urlparse(domain).netloc:
                     continue
 
+                # Skip SAME-PAGE anchor jumps (a table-of-contents' own
+                # "#some-heading" links, "back to top", etc.) - confirmed
+                # on a real run: 29.6% of rows were a ToC linking to
+                # fragments of ITS OWN post, not a different page. That's
+                # not real internal-linking signal (a paragraph "related
+                # to" its own page's title is trivially true and
+                # teaches nothing useful) - compare path, ignoring any
+                # #fragment, which urlparse already strips off separately.
+                if (urlparse(target_url).netloc == urlparse(url).netloc
+                        and urlparse(target_url).path.rstrip("/") == urlparse(url).path.rstrip("/")):
+                    continue
+
                 if target_url not in title_cache:
                     target_html = _get(target_url)
                     title_cache[target_url] = _extract_page_title(target_html) if target_html else ""
@@ -196,12 +464,35 @@ def harvest_positive_pairs(domain: str) -> List[Dict]:
                     continue
 
                 pairs.append({
-                    "text": node.text.strip(),
+                    "text": node_text,
                     "target_title": target_title,
                     "label": 1,
+                    "source_url": url,
+                    "target_url": target_url,
                 })
 
         print(f"  parsed {url} -> {len(parsed.nodes)} nodes")
+
+    if oversized_nodes_skipped:
+        print(f"  skipped {oversized_nodes_skipped} oversized node(s) (>{MAX_NODE_CHARS_FOR_TRAINING} chars - "
+              f"merged containers, not real single paragraphs)")
+
+    # parser.py has no concept of "article body" vs. "shared page
+    # template" - it extracts every text node with links, including the
+    # header/sidebar/footer nav that most CMSs repeat verbatim on EVERY
+    # page. A real article paragraph essentially never appears
+    # word-for-word on more than one post; a global nav block does, on
+    # nearly all of them. So anything whose exact text showed up on 2+
+    # different post URLs this run is treated as boilerplate, not
+    # genuine paragraph content, and dropped - this is what was letting
+    # things like a Moz nav menu become the majority of the dataset.
+    BOILERPLATE_MIN_POSTS = 2
+    boilerplate_texts = {text for text, urls in node_text_seen_on.items() if len(urls) >= BOILERPLATE_MIN_POSTS}
+    if boilerplate_texts:
+        before = len(pairs)
+        pairs = [p for p in pairs if p["text"] not in boilerplate_texts]
+        print(f"  dropped {before - len(pairs)} pair(s) whose text repeated verbatim across "
+              f"{BOILERPLATE_MIN_POSTS}+ posts (nav/footer boilerplate, not real article content)")
 
     print(f"  {len(pairs)} positive pairs harvested from {domain}")
     return pairs
@@ -215,18 +506,24 @@ def generate_negative_pairs(positive_pairs: List[Dict], ratio: float = 1.0) -> L
     MultipleNegativesRankingLoss (used in finetune_candidates_model.py)
     is trained on.
     """
-    all_titles = [p["target_title"] for p in positive_pairs]
+    # Keep title and target_url paired up when sampling a "wrong" target,
+    # so a negative's target_url still actually points at the page named
+    # by its target_title, instead of a title from one page glued to a
+    # URL from another.
+    all_title_urls = [(p["target_title"], p["target_url"]) for p in positive_pairs]
     negatives = []
 
     n_negatives = int(len(positive_pairs) * ratio)
     for p in random.sample(positive_pairs, min(n_negatives, len(positive_pairs))):
-        wrong_title = random.choice(all_titles)
+        wrong_title, wrong_url = random.choice(all_title_urls)
         if wrong_title == p["target_title"]:
             continue
         negatives.append({
             "text": p["text"],
             "target_title": wrong_title,
             "label": 0,
+            "source_url": p["source_url"],
+            "target_url": wrong_url,
         })
 
     return negatives
