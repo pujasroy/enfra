@@ -124,10 +124,36 @@ from page_summarizer import get_or_generate_summary
 
 # Blended-score threshold below which a candidate is dropped rather than
 # force-fed to the LLM.
-MIN_SIMILARITY = float(os.environ.get("CANDIDATES_MIN_SIMILARITY", "0.38"))
+#
+# LOWERED from 0.38 to 0.30 (2026-10): 0.38 was tuned against a 5-case
+# hand-written placeholder eval set, on the BASE model only, BEFORE the
+# run_live_demo.py pagination bug was found and fixed (see that file's
+# docstring) - at the time it was tuned, ~97.6% of a large site's real
+# candidate pool was never even reaching this filter, so the threshold was
+# effectively only ever tested against a tiny, artificially easy pool. Now
+# that the real pool is actually visible, a stricter cutoff risks dropping
+# genuinely good matches before the LLM ever sees them - the exact
+# complaint that triggered this change ("the llm skipped a lot of anchors
+# that otherwise a human has inserted"). Lowering this trades some precision
+# (a few more borderline candidates reach the LLM) for recall (fewer good
+# matches get silently filtered out upstream of the LLM's own judgment,
+# which is a stronger filter anyway - see llm_proposer_gemini.py's prompt).
+# Re-tune for real once training_data_to_eval_cases.py + tune_candidate_
+# filter.py are run against the real harvested dataset instead of the old
+# placeholder cases.
+MIN_SIMILARITY = float(os.environ.get("CANDIDATES_MIN_SIMILARITY", "0.30"))
 
 # How many top-scoring candidates to keep per node.
-DEFAULT_TOP_K = int(os.environ.get("CANDIDATES_TOP_K", "5"))
+#
+# RAISED from 5 to 15 (2026-10), same reasoning as MIN_SIMILARITY above: a
+# narrow top_k=5 means a genuinely relevant page ranked 6th-15th by
+# similarity never even gets OFFERED to the LLM, no matter how good the
+# LLM's own judgment is. Widening this shifts more of the actual relevance
+# decision onto the LLM (which sees real excerpts, not just a similarity
+# score) and away from the embedding step, which is the right division of
+# labor now that get_candidates() is feeding a large real pool instead of a
+# handful of dead-link-repair candidates.
+DEFAULT_TOP_K = int(os.environ.get("CANDIDATES_TOP_K", "15"))
 
 # blended_score = cosine_similarity + LEXICAL_BONUS_WEIGHT * lexical_overlap
 #
@@ -197,6 +223,46 @@ _embed_cache_disk: Dict[str, List[float]] = {}
 _embed_cache_loaded = False
 _embed_cache_dirty = False
 
+_model_identity_cached: Optional[str] = None
+
+
+def _model_identity() -> str:
+    """
+    A string that changes whenever the ACTUAL embedding model changes -
+    not just whenever CANDIDATES_EMBEDDING_MODEL's string value changes.
+    For a Hugging Face model name (e.g. "all-MiniLM-L6-v2"), the name
+    alone is enough - those are immutable by convention. For a LOCAL
+    DIRECTORY (what finetune_candidates_model.py's OUTPUT_DIR produces),
+    the path alone is NOT enough: retraining overwrites that same
+    directory with new weight files, so the path string is identical
+    before and after retraining even though the model itself is
+    completely different. Folding in the directory's most recent
+    modification time catches that case - a fresh training run touches
+    every file it writes, bumping this value and busting the cache.
+    Cached for the process lifetime (mtimes don't change mid-run).
+    """
+    global _model_identity_cached
+    if _model_identity_cached is not None:
+        return _model_identity_cached
+
+    identity = CANDIDATES_EMBEDDING_MODEL
+    if os.path.isdir(CANDIDATES_EMBEDDING_MODEL):
+        try:
+            latest_mtime = max(
+                os.path.getmtime(os.path.join(root, fname))
+                for root, _, files in os.walk(CANDIDATES_EMBEDDING_MODEL)
+                for fname in files
+            )
+            identity = f"{CANDIDATES_EMBEDDING_MODEL}@{latest_mtime}"
+        except (OSError, ValueError):
+            # Empty/unreadable directory - fall back to the bare path
+            # rather than crashing; worst case is the old staleness bug,
+            # not a new failure mode.
+            pass
+
+    _model_identity_cached = identity
+    return identity
+
 
 def _load_embed_cache_disk() -> None:
     global _embed_cache_disk, _embed_cache_loaded
@@ -260,7 +326,19 @@ def _embed_cached(text: str) -> tuple:
     # corrupting every score it's used in - same bug class
     # page_summarizer.py's cache already guards against for provider
     # switches (see that file's "provider mismatch" comment).
-    key = hashlib.sha256(f"{CANDIDATES_EMBEDDING_MODEL}::{text}".encode("utf-8")).hexdigest()
+    #
+    # BUT the model identity can't be just the CANDIDATES_EMBEDDING_MODEL
+    # string when it's a local directory path (e.g.
+    # finetune_candidates_model.py's OUTPUT_DIR) - retraining overwrites
+    # that SAME path with new weights, so the path string alone doesn't
+    # change, and this cache would keep serving pre-retraining vectors
+    # forever (confirmed: this exact bug made a freshly-retrained model
+    # reproduce its predecessor's output byte-for-byte - the new weights
+    # loaded into memory but every embed() call short-circuited on a
+    # cache hit before ever touching them). _model_identity() below
+    # folds in the directory's own last-modified time for a local path,
+    # so retraining naturally busts the cache with no manual cleanup.
+    key = hashlib.sha256(f"{_model_identity()}::{text}".encode("utf-8")).hexdigest()
     cached = _embed_cache_disk.get(key)
     if cached is not None:
         return tuple(cached)
@@ -410,6 +488,7 @@ def _score_all_pages(
     wp: WordPressClient,
     page_titles: Dict[int, str],
     all_nodes_in_order: Optional[List[LinkableNode]] = None,
+    exclude_post_id: Optional[int] = None,
 ) -> List[Tuple[float, int, str, str, Dict]]:
     """
     Scores every real candidate page against this node in one batched
@@ -421,6 +500,21 @@ def _score_all_pages(
     query via _context_window_text() above - the returned candidates are
     still exactly this one node's shortlist; only what gets searched FOR
     changes.
+
+    `exclude_post_id`, when given, drops that one page from the candidate
+    pool entirely, before scoring - see get_candidates()'s docstring for
+    why this matters: wp.list_candidate_pages() returns EVERY post,
+    including the one currently being refreshed, and nothing upstream of
+    this ever filtered that out. A generic intro/conclusion/FAQ paragraph
+    often reads as the single best semantic match for the post's OWN
+    title+summary (it's restating the post's own topic, after all) -
+    confirmed directly against a real run where 34 of 60 rejections
+    (57%) were "Proposal links a post to itself", heavily concentrated in
+    the first and last stretches of the post. Since the LLM is only
+    allowed one proposal per node, a node that spends its one shot on a
+    self-link gets NOTHING, with no fallback to the next-best real page -
+    this is the actual, confirmed cause of real recall being clustered in
+    the middle of a post and nearly absent at the start/end.
     """
     query_text = _context_window_text(node, all_nodes_in_order)
     node_vector = np.array(_embed_cached(query_text), dtype=np.float32)
@@ -431,6 +525,8 @@ def _score_all_pages(
     lexical_scores = []
     for page in wp.list_candidate_pages():
         pid = page["id"]
+        if exclude_post_id is not None and pid == exclude_post_id:
+            continue
         title = page_titles.get(pid, "")
         if not title:
             continue
@@ -469,6 +565,7 @@ def get_candidates(
     page_titles: Dict[int, str],
     top_k: int = DEFAULT_TOP_K,
     all_nodes_in_order: Optional[List[LinkableNode]] = None,
+    exclude_post_id: Optional[int] = None,
 ) -> List[Candidate]:
     """
     Returns up to top_k real pages semantically (+ lexically) relevant to
@@ -482,8 +579,17 @@ def get_candidates(
     neighbors (see _context_window_text). The candidates returned are
     still only ever for THIS node_id; omitting it reproduces the exact
     node-in-isolation behavior from before this feature existed.
+
+    `exclude_post_id`: pass the id of the post currently being refreshed
+    (pipeline.py's post_id) so it never appears in its own candidate list -
+    see _score_all_pages' docstring for why this is a real, confirmed bug
+    fix, not a defensive nice-to-have. Optional and defaults to None
+    (old behavior) so every existing call site/test that doesn't know
+    about a "current post" (link_health.py's dead-link repair path
+    already passes it via pipeline.py; a standalone test building its own
+    fake WordPressClient keeps working unchanged).
     """
-    scored = _score_all_pages(node, wp, page_titles, all_nodes_in_order)
+    scored = _score_all_pages(node, wp, page_titles, all_nodes_in_order, exclude_post_id=exclude_post_id)
     scored = [s for s in scored if s[0] >= MIN_SIMILARITY]
     scored.sort(reverse=True, key=lambda x: x[0])
 
@@ -502,6 +608,7 @@ def get_candidates(
 def get_all_candidates(
     wp: WordPressClient,
     page_titles: Dict[int, str],
+    exclude_post_id: Optional[int] = None,
 ) -> List[Candidate]:
     """
     The full, real candidate list - every page WordPress reports, no
@@ -521,10 +628,20 @@ def get_all_candidates(
     get_candidates() per node instead - see pipeline.py's docstring - so
     this function staying "give the LLM everything" isn't a gap, it's the
     small-site half of a now size-aware choice.
+
+    `exclude_post_id`: same reasoning as get_candidates()'s own param -
+    the post currently being refreshed should never be offered as a
+    target for its own nodes. Matters just as much here: even with 100%
+    of relevance judgment left to the LLM, the LLM still can't propose a
+    target that was never in the list - and the FIX is to never hand it
+    that target in the first place, not to rely on it noticing on its own
+    (it mostly didn't).
     """
     out: List[Candidate] = []
     for page in wp.list_candidate_pages():
         pid = page["id"]
+        if exclude_post_id is not None and pid == exclude_post_id:
+            continue
         title = page_titles.get(pid, "")
         if not title:
             continue
