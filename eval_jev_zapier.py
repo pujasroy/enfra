@@ -3,7 +3,7 @@ eval_jev_zapier.py - does Jev beat the cosine cutoff on REAL ground truth?
 
 Uses the Zapier "What is AI orchestration?" test you already built:
   zapier_live_content.json        the article with its /blog/ links stripped
-  zapier_ground_truth_links.py    (JSON) the links that were stripped
+  zapier_ground_truth_links.json  the links that were stripped
   zapier_full_candidate_pool.json the 4,227-post Zapier blog inventory
 
 For every node that originally carried a link, we know which page it
@@ -66,7 +66,7 @@ BASELINE_MIN = candidates.MIN_SIMILARITY  # 0.30 unless overridden by env
 BASELINE_TOP_K = candidates.DEFAULT_TOP_K  # 15 unless overridden by env
 
 LIVE_PATH = "zapier_live_content.json"
-GT_PATH = "zapier_ground_truth_links.py"  # JSON despite the extension
+GT_PATH = "zapier_ground_truth_links.json"
 POOL_PATH = "zapier_full_candidate_pool.json"
 
 
