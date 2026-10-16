@@ -36,20 +36,32 @@ Order of operations (matches the numbered list from the conversation):
                                     step 1.5's dead-link repair below, which
                                     is a deterministic decision, not an LLM
                                     one - see link_health.py.
-  3. llm_proposer_groq.propose_edits_for_nodes_batch - real Groq call
+  3. llm_proposer_minimax.propose_edits_for_nodes_batch - real MiniMax call
                                     (all eligible nodes in ONE request per
                                     post, not one call per node - see the
                                     comment above nodes_needing_llm below),
                                     proposes structured edits only, for
                                     nodes NOT already handled by step 1.5.
                                     Same call shape as the also-still-
-                                    present llm_proposer_gemini.py - swap
-                                    the import below to go back to Gemini
-                                    for the interlinking decision itself.
+                                    present llm_proposer_gemini.py and
+                                    llm_proposer_groq.py - swap the import
+                                    below to go back to either for the
+                                    interlinking decision itself. Switched
+                                    from Groq to MiniMax because Groq's
+                                    free-tier daily quota (shared across
+                                    EVERY call against one model, including
+                                    page_summarizer.py's) was observed
+                                    stalling a real run for ~1700 seconds
+                                    mid-refresh; MiniMax is paid (small
+                                    per-call cost, see llm_proposer_minimax.py's
+                                    module docstring) with no such daily cap.
                                     (page_summarizer.py's candidate-excerpt
                                     generation is a SEPARATE choice of
                                     provider - see its own module docstring
-                                    - independent of this one.)
+                                    - independent of this one, and is left
+                                    on Groq since those calls are cheap,
+                                    already cached, and unaffected by this
+                                    switch.)
   4. validator.validate_all      - deterministic accept/reject, resolves real hrefs
   5. patcher.apply_all           - surgical DOM patch, nothing else touched
   6. safety checks + wp.push_post_html - abort on mismatch, else write with
@@ -70,7 +82,7 @@ from urllib.parse import urlparse
 
 from parser import parse_post
 from candidates import get_candidates, get_all_candidates
-from llm_proposer_groq import propose_edits_for_nodes_batch
+from llm_proposer_minimax import propose_edits_for_nodes_batch
 from link_health import find_broken_links, build_fix_for_broken_link
 
 # Once a site's real candidate pool (every page wp.list_candidate_pages()
@@ -208,7 +220,10 @@ def refresh_internal_links(
     # going to use its output. Past the threshold, per-node
     # get_candidates() calls below generate summaries for only the pages
     # that end up relevant to each node, not the whole inventory up front.
-    all_candidates = None if use_filtered_candidates else get_all_candidates(wp, page_titles)
+    all_candidates = (
+        None if use_filtered_candidates
+        else get_all_candidates(wp, page_titles, exclude_post_id=post_id)
+    )
     # Nodes that need an LLM opinion are collected here instead of being
     # sent one at a time. propose_edits_for_nodes_batch() already accepts
     # any number of (node, candidates) pairs in a single request (see its
@@ -230,7 +245,9 @@ def refresh_internal_links(
         broken = find_broken_links(node, wp, site_domain)
         if broken:
             # Deterministic path - no LLM call for this node at all.
-            similarity_ranked = get_candidates(node, wp, page_titles, all_nodes_in_order=parsed.nodes)
+            similarity_ranked = get_candidates(
+                node, wp, page_titles, all_nodes_in_order=parsed.nodes, exclude_post_id=post_id
+            )
             for broken_link in broken:
                 fix = build_fix_for_broken_link(node, broken_link, similarity_ranked)
                 if fix is not None:
@@ -243,7 +260,9 @@ def refresh_internal_links(
         # different per node, since get_candidates() scores against that
         # node's specific (context-widened) text.
         node_candidates = (
-            get_candidates(node, wp, page_titles, all_nodes_in_order=parsed.nodes)
+            get_candidates(
+                node, wp, page_titles, all_nodes_in_order=parsed.nodes, exclude_post_id=post_id
+            )
             if use_filtered_candidates else all_candidates
         )
         if not node_candidates:

@@ -22,6 +22,16 @@ Post id 1 (the real "Best Content Optimization Tools" post) is the default
 target. Pass a different id as the first argument to refresh a different
 seeded post, e.g. `python3 run_live_demo.py 5 --live`.
 
+By default the visual before/after always writes to demo_report.html,
+which means a second run (e.g. switching CANDIDATES_EMBEDDING_MODEL to
+compare the fine-tuned model against the base one) silently overwrites the
+first run's report - exactly what you don't want when the whole point is
+to compare them side by side. Pass --report <path> to give each run its
+own file instead, e.g.:
+    python3 run_live_demo.py 12 --report demo_report_base.html
+    export CANDIDATES_EMBEDDING_MODEL=".../finetuned-interlinking-model"
+    python3 run_live_demo.py 12 --report demo_report_finetuned.html
+
 To reset the demo back to a clean slate (undo any --live writes), stop
 local_wp_server.py, delete wp_live_state.json, and restart it - it reloads
 straight from the untouched wp_seed_data.json.
@@ -53,6 +63,18 @@ def _fetch_page_titles(base_url: str) -> dict:
 def main():
     args = sys.argv[1:]
     live = "--live" in args
+
+    report_path = REPORT_PATH
+    if "--report" in args:
+        idx = args.index("--report")
+        try:
+            report_path = args[idx + 1]
+        except IndexError:
+            print("--report needs a filename, e.g. --report demo_report_base.html")
+            sys.exit(1)
+        # Strip both the flag and its value out before reading the post id.
+        args = args[:idx] + args[idx + 2:]
+
     positional = [a for a in args if a != "--live"]
     post_id = int(positional[0]) if positional else 1
     dry_run = not live
@@ -100,8 +122,8 @@ def main():
     # changed links highlighted right in place. See render_report.py for
     # how the highlighting is derived.
     mode_label = "LIVE - written to WordPress" if live else "DRY RUN - preview only"
-    render_html_report(result, title, mode_label, REPORT_PATH)
-    print(f"\nVisual before/after written to {REPORT_PATH} - open it in your browser.")
+    render_html_report(result, title, mode_label, report_path)
+    print(f"\nVisual before/after written to {report_path} - open it in your browser.")
 
 
 if __name__ == "__main__":

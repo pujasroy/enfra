@@ -66,6 +66,7 @@ from groq import Groq, RateLimitError, APIStatusError, APIConnectionError
 
 from models import LinkableNode, Candidate, LinkProposal
 from llm_proposer_gemini import BATCH_SYSTEM_PROMPT, build_batch_user_prompt
+import llm_proposal_cache
 
 # Overridable via env var, same pattern as GEMINI_MODEL - swap models with
 # `export GROQ_MODEL=some-other-model-name`, no code edit needed.
@@ -255,13 +256,18 @@ def _call_model_with_retry(client: Groq, model: str, user_prompt: str, system_pr
             rate_limit_attempt += 1
             if rate_limit_attempt >= _MAX_RATE_LIMIT_ATTEMPTS:
                 raise
-            time.sleep(_retry_after_seconds(e, _RATE_LIMIT_RETRY_SECONDS))
+            wait_s = _retry_after_seconds(e, _RATE_LIMIT_RETRY_SECONDS)
+            print(f"  [groq:{model}] rate limited (429) - waiting {wait_s:.0f}s "
+                  f"before retry {rate_limit_attempt}/{_MAX_RATE_LIMIT_ATTEMPTS}...")
+            time.sleep(wait_s)
         except APIConnectionError as e:
             last_error = e
             server_error_attempt += 1
             if server_error_attempt >= max_attempts:
                 raise
             backoff = _BASE_BACKOFF_SECONDS * (2 ** (server_error_attempt - 1))
+            print(f"  [groq:{model}] connection error - waiting {backoff:.0f}s "
+                  f"before retry {server_error_attempt}/{max_attempts}...")
             time.sleep(backoff + random.uniform(0, 1))
         except APIStatusError as e:
             if e.status_code < 500:
@@ -270,6 +276,8 @@ def _call_model_with_retry(client: Groq, model: str, user_prompt: str, system_pr
                     json_validate_attempt += 1
                     if json_validate_attempt >= _MAX_JSON_VALIDATE_ATTEMPTS:
                         raise
+                    print(f"  [groq:{model}] model returned invalid JSON - retrying "
+                          f"{json_validate_attempt}/{_MAX_JSON_VALIDATE_ATTEMPTS}...")
                     time.sleep(_BASE_BACKOFF_SECONDS + random.uniform(0, 1))
                     continue
                 raise  # a non-5xx 4xx (bad key, bad request) is never transient
@@ -278,6 +286,8 @@ def _call_model_with_retry(client: Groq, model: str, user_prompt: str, system_pr
             if server_error_attempt >= max_attempts:
                 raise
             backoff = _BASE_BACKOFF_SECONDS * (2 ** (server_error_attempt - 1))
+            print(f"  [groq:{model}] server error ({e.status_code}) - waiting {backoff:.0f}s "
+                  f"before retry {server_error_attempt}/{max_attempts}...")
             time.sleep(backoff + random.uniform(0, 1))
 
 
@@ -365,18 +375,20 @@ def _call_with_retry(user_prompt: str, system_prompt: str):
 # against TPM), and _estimate_tokens's char-based estimate being
 # approximate, not exact.
 #
-# 5500, not something more conservative like 3500: with a real ~21-page
-# candidate list (each with a genuine LLM-generated excerpt, not just a
-# title - see page_summarizer.py), the shared CANDIDATE PAGES block alone
-# already eats a big chunk of a small budget, which meant 3500 produced
-# batches of only 1-5 nodes each and 160 nodes turning into 61 separate
-# Groq requests - technically safe, but slow (each is its own network
-# round-trip) and wasteful (that same ~2000-token candidate block gets
-# re-sent in EVERY batch, since each Groq call is stateless). 5500 leaves
-# ~2500 tokens of headroom for the response + estimation slack, which is
-# still comfortably under 8,000 while letting each batch actually hold a
-# meaningful number of nodes.
-_MAX_PROMPT_TOKENS_PER_REQUEST = int(os.environ.get("GROQ_MAX_PROMPT_TOKENS_PER_REQUEST", "5500"))
+# 4000, not 5500: a real run with a dense batch (candidate titles/anchor
+# text heavy on quotes and punctuation) measured 8,254 ACTUAL tokens
+# against an estimated 5,500 - _estimate_tokens's char/3 approximation
+# undercounted by ~50% for that batch, and the resulting 8,254 > 8,000
+# TPM cap came back as a hard, non-retryable 413 that crashed the whole
+# run (costing you every batch's progress up to that point, not just the
+# one oversized batch - the single biggest real "speed" loss observed in
+# practice, worse than any amount of legitimate retry waiting). 4000
+# leaves enough headroom that even a ~50% underestimate on a dense batch
+# still lands under 8,000, at the cost of slightly smaller batches (a few
+# more requests) than 5500 would produce - a trade worth making since a
+# crash forces a full restart from batch 1, while a few extra requests
+# just take a bit longer.
+_MAX_PROMPT_TOKENS_PER_REQUEST = int(os.environ.get("GROQ_MAX_PROMPT_TOKENS_PER_REQUEST", "4000"))
 
 
 def _estimate_tokens(text: str) -> int:
@@ -457,6 +469,13 @@ def propose_edits_for_nodes_batch(
     comment), it's transparently split into multiple smaller Groq calls
     and the results are merged - pipeline.py never needs to know.
 
+    CACHED PER NODE (see llm_proposal_cache.py) - same mechanism as
+    llm_proposer_minimax.py: a node whose exact question (this model, this
+    text, this exact candidate list) has already been answered is served
+    from disk with zero Groq calls, which matters a lot more here than for
+    MiniMax given Groq's free-tier daily quota is the thing actually
+    running out.
+
     return_debug=True: for a single batch, returns (proposals, user_prompt,
     raw_json) exactly as before. If the node list actually got split into
     multiple Groq requests, user_prompt/raw_json instead contain ALL
@@ -468,15 +487,34 @@ def propose_edits_for_nodes_batch(
     if not nodes_and_candidates:
         return ([], None, None) if return_debug else []
 
-    batches = _split_into_batches(nodes_and_candidates, all_nodes_in_order)
+    all_proposals: List[LinkProposal] = []
+    to_fetch: List[Tuple[LinkableNode, List[Candidate]]] = []
+    cache_hits = 0
+
+    for node, cands in nodes_and_candidates:
+        key = llm_proposal_cache.cache_key(GROQ_MODEL, node, cands)
+        cached = llm_proposal_cache.get_cached(key)
+        if cached is not None:
+            all_proposals.extend(cached)
+            cache_hits += 1
+        else:
+            to_fetch.append((node, cands))
+
+    if cache_hits:
+        print(f"{cache_hits} node(s) already answered by {GROQ_MODEL} for this exact "
+              f"candidate list - served from cache, 0 API calls.")
+
+    if not to_fetch:
+        return (all_proposals, None, None) if return_debug else all_proposals
+
+    batches = _split_into_batches(to_fetch, all_nodes_in_order)
 
     if len(batches) > 1:
         print(
-            f"{len(nodes_and_candidates)} node(s) would exceed Groq's per-request token "
+            f"{len(to_fetch)} node(s) would exceed Groq's per-request token "
             f"budget in one call - splitting into {len(batches)} smaller requests..."
         )
 
-    all_proposals: List[LinkProposal] = []
     all_prompts: List[str] = []
     all_raw_jsons: List[str] = []
     for i, batch in enumerate(batches, start=1):
@@ -484,9 +522,14 @@ def propose_edits_for_nodes_batch(
         print(f"Calling Groq ({GROQ_MODEL}) with {len(batch)} node(s) - {label} - please wait...")
         proposals, user_prompt, raw_json = _call_groq_for_batch(batch, all_nodes_in_order)
         print(f"Groq responded ({label}).")
-        all_proposals.extend(proposals)
         all_prompts.append(user_prompt)
         all_raw_jsons.append(raw_json)
+
+        for node, cands in batch:
+            node_proposals = [p for p in proposals if p.node_id == node.node_id]
+            key = llm_proposal_cache.cache_key(GROQ_MODEL, node, cands)
+            llm_proposal_cache.store(key, node_proposals)
+            all_proposals.extend(node_proposals)
 
     if return_debug:
         separator = "\n\n--- NEXT BATCH ---\n\n"

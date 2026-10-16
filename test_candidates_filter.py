@@ -153,13 +153,28 @@ def _with_temp_cache_file():
     """Points candidates.py's disk cache at a fresh temp file for this test
     run, so it never reads/writes the real embedding_cache.json next to the
     other scratchpad files, and resets the in-process lru_cache + disk-cache
-    globals so each scenario starts from a clean slate."""
+    globals so each scenario starts from a clean slate.
+
+    BUG FIXED HERE: this used to only reset the IN-MEMORY cache dict and
+    return a temp path for the caller to optionally patch EMBED_CACHE_PATH
+    with - but only ONE scenario actually did that patch. _flush_embed_cache_disk()
+    runs via atexit (at process exit, not at test end), so whichever
+    scenario ran LAST left its fake 4-dim vectors in cd._embed_cache_disk,
+    and at interpreter exit they got written straight into the REAL
+    embedding_cache.json (still pointed at by cd.EMBED_CACHE_PATH, never
+    redirected for those scenarios) - silently corrupting the real
+    pipeline's cache with fake, wrong-dimension vectors under the SAME
+    cache keys (sha256("all-MiniLM-L6-v2::<text>")) the real model would
+    use, since CANDIDATES_EMBEDDING_MODEL is never overridden here either.
+    Now EMBED_CACHE_PATH itself is redirected on every call, unconditionally,
+    so no scenario can ever reach the real file no matter the run order."""
     cd._embed_cached.cache_clear()
     cd._embed_cache_disk.clear()
     cd._embed_cache_loaded = True  # pretend we already "loaded" an empty disk cache
     cd._embed_cache_dirty = False
     tmp = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
     tmp.close()
+    cd.EMBED_CACHE_PATH = tmp.name
     return tmp.name
 
 

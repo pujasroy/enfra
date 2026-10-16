@@ -88,11 +88,24 @@ GEMINI_FALLBACK_MODELS = [
 # nothing downstream of the LLM call needs to change AT ALL to support
 # batching - only how the list gets built changes.
 #
-# NOTE the cross-node duplicate-target problem this might raise (e.g. two
-# different nodes in the same batch both picking the same target_post_id)
-# is NOT solved here or by prompting - it's caught deterministically by
-# validator.py's MAX_LINKS_PER_TARGET_PER_RUN cap, after every proposal in
-# the run (batched or not) has come back. See validator.py for why.
+# NOTE the cross-node duplicate-target problem (two different nodes in the
+# same batch both picking the same target_post_id) still has a FINAL,
+# deterministic backstop: validator.py's MAX_LINKS_PER_TARGET_PER_RUN cap,
+# applied first-come-first-served in document order, after every proposal
+# in the run has come back. That cap is dumb on purpose (it has no way to
+# compare proposal QUALITY) - it exists to guarantee the rule is never
+# violated even if the model ignores the instruction below. But relying on
+# it ALONE means an earlier, weaker match can "win" a target over a later,
+# better one purely by appearing first in the document - arbitrary, not
+# quality-based. Since a batch now commonly contains many nodes AT ONCE
+# (see llm_proposer_minimax.py's batching), the model itself can usually
+# see every node competing for the same target in a single prompt, so
+# BATCH_SYSTEM_PROMPT below now asks it to resolve that conflict with real
+# judgment before the dumb cap ever has to break a tie. This doesn't make
+# the cap unnecessary (a conflict CAN still span two different batches when
+# a post is large enough to need more than one request), it just means the
+# common case (both nodes in the same batch) gets a quality-aware decision
+# instead of an arbitrary one.
 # ---------------------------------------------------------------------------
 
 BATCH_SYSTEM_PROMPT = """You are an internal-linking assistant for a WordPress blog.
@@ -192,6 +205,20 @@ Hard rules (apply separately, per node):
     node's own "--- NODE <id> ---" header.
   - Respond ONLY as a JSON array of proposals in the schema you are given.
     Do not output HTML, markdown, or any prose outside the array.
+
+CROSS-NODE RULE (apply across ALL nodes in this request together, not per
+node in isolation): if more than one node below could reasonably link to
+the SAME target_post_id, do NOT propose that target for all of them.
+Compare the nodes competing for it and propose it for ONLY the single node
+where it is the best, most natural fit (the strongest topical match, the
+most natural anchor phrase, the most central mention of that
+topic/entity) - leave it out of every other node's entry entirely, even if
+those other nodes also have a reasonable, weaker connection. A page should
+normally be linked at most once across this whole request unless it is
+genuinely central to more than one distinct, well-separated part of the
+post. This is your judgment call to make - you can see every node's actual
+text here, which is a better position to decide from than a rule applied
+after the fact with no way to compare quality.
 """
 
 

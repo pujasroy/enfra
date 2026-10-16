@@ -2,9 +2,25 @@
 build_training_data.py
 =======================
 Builds a fine-tuning dataset for the candidate-matching embedding model,
-using PUBLIC marketing/SEO blog posts instead of Enfra's private client
-data - sidesteps the "I don't have access to client data" problem
-entirely, and is a cleaner resume story too.
+using PUBLIC blog posts instead of Enfra's private client data -
+sidesteps the "I don't have access to client data" problem entirely, and
+is a cleaner resume story too.
+
+SELECTION CRITERION FOR SEED_DOMAINS, STATED EXPLICITLY (this changed
+from an earlier version of this file, which picked only SEO/marketing
+blogs): a domain belongs in this list if it does HEAVY, DELIBERATE
+INTERNAL LINKING - full stop, regardless of what industry/niche it's in.
+A real run proved why the niche itself matters: a model fine-tuned on
+three SEO/marketing blogs (Enfra, Backlinko, Moz) generalized noticeably
+worse to a completely different niche (Zapier's workflow-automation blog)
+than the un-fine-tuned base model did on the same test - not because the
+training set was too small or too single-source (it had 3 real domains,
+1,116 rows), but because all three sources shared one narrow topic
+cluster. Enfra's own clients span many industries, so the fix is
+DIVERSITY OF NICHE in the training set, not just more volume from
+similar sources. Each new domain added here should be deliberately
+UNLIKE the others already in the list - a second SaaS/productivity blog
+doesn't help as much as a finance, health, or e-commerce blog would.
 
 THE KEY INSIGHT: a real blog post's EXISTING internal links are free,
 pre-labeled training data. If a Backlinko post already links the phrase
@@ -69,16 +85,33 @@ from parser import parse_post, TEXT_TAGS
 # script can harvest without any manual labeling: real editorial judgment
 # about which of ENFRA'S OWN pages a given paragraph should point to,
 # which is exactly the judgment the fine-tuned model needs to get good at.
-# The rest are well-known SEO/marketing blogs known for heavy, deliberate
-# internal linking (good signal density) - useful for general
-# marketing/SEO vocabulary and writing style, but a secondary source, not
-# a substitute for Enfra's own. VERIFY each domain's robots.txt / terms
-# before running at any real scale - this list is a starting point, not a
-# pre-cleared list.
+#
+# Everything after it is picked for NICHE DIVERSITY, not topic similarity
+# to Enfra or to each other - see the module docstring's "SELECTION
+# CRITERION" note for why. The three originally here (Backlinko, Moz)
+# were both SEO/marketing blogs, which is what caused the real
+# generalization gap this list is now being broadened to fix. The
+# additions below are STARTING CANDIDATES across different industries,
+# each chosen because it's publicly known for heavy internal linking
+# (long-form guide content, "related reading" sections, glossary-style
+# cross-linking) - NOT pre-cleared. VERIFY each domain's robots.txt and
+# terms of use yourself before running this against it at any real scale
+# - the existing _is_allowed() robots.txt check in this script is a
+# floor, not a substitute for actually reading a site's terms.
 SEED_DOMAINS = [
     "https://enfra.ai",
     "https://backlinko.com",
     "https://moz.com/blog",
+    # --- candidates below: different niches, not yet verified/run -----
+    # SaaS / workflow automation (the exact niche the Zapier test
+    # exposed as missing):
+    "https://zapier.com/blog",
+    # Compliance / security automation (B2B SaaS):
+    "https://sprinto.com/blog",
+    # Developer tools / API platforms:
+    "https://stripe.com/blog",
+    # Fintech infra / identity verification (B2B SaaS):
+    "https://hyperverge.co/blog",
     # ahrefs.com/blog removed - its sitemap doesn't expose a "blog"-named
     # sub-sitemap, so harvesting it pulled in /academy/ course pages
     # instead of actual blog posts (confirmed in a real run: 2682 of
@@ -94,9 +127,63 @@ SEED_DOMAINS = [
 # page like "/blog/sitemap.html"). Domains not listed here (backlinko.com,
 # moz.com/blog) already resolved to real post URLs without this, so they
 # are left unrestricted.
+#
+# zapier.com/blog added after a real run confirmed its sitemap.xml mixes
+# real posts in with listing/index pages (/blog/all-articles/, and the
+# bare /blog/ homepage itself) under the exact same leaf sitemap - same
+# failure shape as enfra.ai's, just different junk URLs. See also
+# _NON_POST_PATH_PATTERNS below, which catches category/tag/author pages
+# on ANY domain (not just ones listed here), since those are a near-
+# universal blog-sitemap pattern, not specific to one site.
 REQUIRED_PATH_PREFIX = {
     "https://enfra.ai": "/blog/",
+    "https://zapier.com/blog": "/blog/",
+    "https://sprinto.com/blog": "/blog/",
+    "https://stripe.com/blog": "/blog/",
+    "https://hyperverge.co/blog": "/blog/",
 }
+
+# Path SEGMENTS (not prefixes - these can appear anywhere in the path)
+# that mean "this is a listing/index/taxonomy page, not an actual
+# article" - applied to EVERY domain, regardless of whether it also has
+# a REQUIRED_PATH_PREFIX entry, since this pattern (a real post sitting
+# right next to its own category/tag/author index in the same sitemap)
+# turned up on zapier.com/blog without being specific to that one site.
+# Confirmed directly against zapier.com/blog/sitemap.xml's real content:
+# "/blog/all-articles/", "/blog/categories/<name>/" entries sit in the
+# SAME leaf sitemap as real posts like "/blog/ai-orchestration/".
+_NON_POST_PATH_PATTERNS = (
+    "/categories/", "/category/", "/tag/", "/tags/",
+    "/author/", "/authors/", "/all-articles/",
+    # shopify.com/blog's real topic-nav hubs use this segment (e.g.
+    # "/blog/topics/marketing", "/blog/topics/dropshipping") - confirmed
+    # via a live fetch of shopify.com/blog listing 13 such links.
+    "/topics/",
+    # "/api/..." under a blog path is a snippet/component endpoint meant
+    # for the page's own JS to call, not a human-readable article - e.g.
+    # shopify.com/blog/api/guide-cta. Not blog-content at all, on any site.
+    "/api/",
+)
+
+
+def _looks_like_non_post_listing(url: str) -> bool:
+    path = urlparse(url).path.lower()
+    return any(pattern in path for pattern in _NON_POST_PATH_PATTERNS)
+
+
+# A handful of sites publish bare hub/feed pages directly under the
+# blog's own path prefix - NOT under /topics/, /category/, etc, so
+# _NON_POST_PATH_PATTERNS above doesn't catch them - that are
+# functionally a listing, not an individual post. These can't be caught
+# by a generic pattern because a real post can have an equally generic-
+# looking single-segment slug, so each entry here is a specific URL
+# confirmed by hand (e.g. via a live fetch showing article cards +
+# pagination instead of a real article body), keyed by domain. Empty for
+# now - shopify.com/blog (whose "/blog/latest", "/blog/markets",
+# "/blog/email-marketing" needed this) was dropped from SEED_DOMAINS in
+# favor of sprinto.com/blog; re-add an entry here if a future domain
+# turns out to have the same kind of bare hub page.
+_EXTRA_NON_POST_URLS: Dict[str, set] = {}
 
 # Real-world safety valve, NOT the same thing as MIN_NODE_CHARS_TO_LABEL
 # in label_eval_cases.py. parser.py's "leaf <div>" pass (see its own
@@ -311,7 +398,11 @@ _NON_HTML_EXTENSIONS = (
 
 def _looks_like_page(url: str) -> bool:
     path = urlparse(url).path.lower()
-    return not path.endswith(_NON_HTML_EXTENSIONS)
+    if path.endswith(_NON_HTML_EXTENSIONS):
+        return False
+    if _looks_like_non_post_listing(url):
+        return False
+    return True
 
 
 def _find_post_urls_from_sitemap(domain: str, limit: int, _depth: int = 0) -> List[str]:
@@ -397,15 +488,25 @@ def _url_qualifies(domain: str, url: str) -> bool:
     """True unless this domain has a REQUIRED_PATH_PREFIX and this URL
     fails it - e.g. for enfra.ai, keeps "/blog/some-real-post" but drops
     the bare "/blog/" index and sitemap-artifact pages like
-    "/blog/sitemap.html"."""
+    "/blog/sitemap.html".
+
+    Looks for the required segment ANYWHERE in the path, not just at the
+    very start - confirmed necessary for shopify.com/blog, whose real
+    posts sit under a locale prefix (e.g. "/in/blog/young-entrepreneurs",
+    presumably "/en/blog/...", "/ca/blog/..." etc. per region) rather
+    than directly at the site root like enfra.ai's "/blog/some-post"."""
+    if url in _EXTRA_NON_POST_URLS.get(domain, ()):
+        return False  # known bare hub/feed page for this domain - see _EXTRA_NON_POST_URLS
     prefix = REQUIRED_PATH_PREFIX.get(domain)
     if not prefix:
         return True
     path = urlparse(url).path
-    if not path.startswith(prefix):
-        return False
-    if path.rstrip("/") == prefix.rstrip("/"):
-        return False  # just the section index, not an actual post
+    idx = path.find(prefix)
+    if idx == -1:
+        return False  # required segment doesn't appear anywhere in the path
+    after = path[idx + len(prefix):].strip("/")
+    if not after:
+        return False  # nothing after the section - just the (possibly locale-prefixed) index page
     if "sitemap" in path.lower():
         return False
     return True

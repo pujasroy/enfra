@@ -1,5 +1,16 @@
 __pycache__/
-   *.pyc
-   finetuned-interlinking-model/
-   training_data.jsonl
-   .DS_Store
+*.pyc
+finetuned-interlinking-model/
+training_data.jsonl
+.DS_Store
+.env
+jev_eval_zapier.json
+ab_results.csv
+fixtures.jsonl
+embedding_cache.json
+llm_proposal_cache.json
+page_summary_cache.json
+.fetch_cache/
+checkpoints/
+training_data.raw.jsonl
+training_data.xlsx

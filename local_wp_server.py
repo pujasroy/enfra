@@ -42,8 +42,15 @@ from fastapi import FastAPI, HTTPException, Query, Response
 from bs4 import BeautifulSoup
 import uvicorn
 
-SEED_PATH = os.path.join(os.path.dirname(__file__), "wp_seed_data.json")
-STATE_PATH = os.path.join(os.path.dirname(__file__), "wp_live_state.json")
+# Overridable via env var so a DIFFERENT seed (e.g. zapier_seed_data.json,
+# built by build_zapier_candidate_pool.py + prepare_zapier_test.py for the
+# Zapier A/B test) can be served without touching the Enfra seed files at
+# all - same idea as GROQ_MODEL/CANDIDATES_EMBEDDING_MODEL being
+# overridable elsewhere in this project. Defaults unchanged, so every
+# existing `python3 local_wp_server.py` invocation still serves the real
+# Enfra seed exactly as before.
+SEED_PATH = os.path.join(os.path.dirname(__file__), os.environ.get("WP_SEED_FILE", "wp_seed_data.json"))
+STATE_PATH = os.path.join(os.path.dirname(__file__), os.environ.get("WP_STATE_FILE", "wp_live_state.json"))
 
 EXCERPT_LENGTH = 200
 
@@ -161,7 +168,8 @@ def get_revisions(post_id: int):
 
 if __name__ == "__main__":
     print(f"Loaded {len(posts_by_id)} posts "
-          f"({'from wp_live_state.json (has previous edits)' if os.path.exists(STATE_PATH) else 'from wp_seed_data.json (clean seed)'}).")
+          f"(from {STATE_PATH if os.path.exists(STATE_PATH) else SEED_PATH} "
+          f"{'(has previous edits)' if os.path.exists(STATE_PATH) else '(clean seed)'}).")
     print("Serving at http://127.0.0.1:8000 ...")
-    print("(delete wp_live_state.json to reset the demo to a clean slate)")
+    print(f"(delete {os.path.basename(STATE_PATH)} to reset the demo to a clean slate)")
     uvicorn.run(app, host="127.0.0.1", port=8000)
