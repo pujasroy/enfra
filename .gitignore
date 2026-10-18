@@ -14,3 +14,12 @@ page_summary_cache.json
 checkpoints/
 training_data.raw.jsonl
 training_data.xlsx
+jev_staged_cache.json
+jev_staged_eval.json
+inventory/
+jev_stage1_cache.json
+jev_answer_cache.json
+wp_zapier_state.json
+tests/*/report_*
+tests/_page_meta_cache.json
+inventory/*_anchors.json

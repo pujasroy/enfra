@@ -1,4 +1,12 @@
 beautifulsoup4
 pydantic
+requests
+numpy
+openai
+typesafe-sdk
+fastapi
+uvicorn
+# only for the older MiniLM-based scripts (candidates.py, eval_jev_zapier.py, fine-tuning):
 sentence-transformers
 google-genai
+groq

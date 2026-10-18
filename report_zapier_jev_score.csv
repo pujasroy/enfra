@@ -1,0 +1,64 @@
+type,node,section,gold_anchor,our_anchor,page,why_missed,paragraph
+MISS,n0,0,orchestration,,Orchestration In Software,,"AI orchestration is the coordination layer that manages how different AI tools, agents, and automations work together, determining the seque"
+MISS,n0,0,agents,,AI Agent Orchestration,,"AI orchestration is the coordination layer that manages how different AI tools, agents, and automations work together, determining the seque"
+MISS,n0,0,automations,,AI Automation Tools,,"AI orchestration is the coordination layer that manages how different AI tools, agents, and automations work together, determining the seque"
+MISS,n16,1,data analysis,,Data Analysis Example,,"Traditional AI deployments often create silos—your chatbot doesn't know what your recommendation engine is doing, and your data analysis too"
+MISS,n17,1,44% of enterprises run multiple AI vendors,,AI Vendor Lock In Survey,,That sprawl is often intentional. A Zapier survey showed that 44% of enterprises run multiple AI vendors simultaneously to spread risk. But 
+MISS,n26,2,AI integration,,AI Integration,,AI integration
+MISS,n28,2,APIs,,API Integration,,"Essential elements of AI integration include data pipelines to move and transform data between systems, APIs and MCP servers (like Zapier MC"
+MISS,n28,2,MCP servers,,MCP,,"Essential elements of AI integration include data pipelines to move and transform data between systems, APIs and MCP servers (like Zapier MC"
+MISS,n28,2,Zapier MCP,,Zapier MCP Guide,,"Essential elements of AI integration include data pipelines to move and transform data between systems, APIs and MCP servers (like Zapier MC"
+MISS,n31,2,automation,,When To Automate,,AI automation
+MISS,n36,2,governance,,AI Governance,,"AI management encompasses monitoring, governance, and lifecycle control for AI models and pipelines—essentially making sure none of your AI "
+MISS,n36,2,AI models,,Best LLM,,"AI management encompasses monitoring, governance, and lifecycle control for AI models and pipelines—essentially making sure none of your AI "
+MISS,n40,2,compliance,,AI Compliance,,"Data governance and compliance implement access controls, audit trails, and data protection."
+MISS,n44,3,tech terminology,,AI Terms,,"You may be thinking, ""Isn't AI orchestration just [insert other tech terminology]?"" The answer is no, but also kinda yes, but mostly no. The"
+MISS,n48,3,AI chatbot,,Best AI Chatbot,,"For example, instead of an AI chatbot that just answers customer questions, an orchestrated AI system could use a chatbot to pass complex qu"
+MISS,n50,3,machine learning,,Machine Learning vs. AI,,"Machine learning operations (MLOps) manage the lifecycle of individual machine learning models, including model development, deployment, mon"
+MISS,n51,3,RPA tools,,Robotic Process Automation,,"AI orchestration takes a broader view. It coordinates complex, multi-system AI workflows that may include multiple ML models along with othe"
+MISS,n52,3,automated workflows,,Workflow Automation,,"In practice, you often need both. MLOps (which sounds like a failed K-pop band) manages the technical aspects of individual models, and an A"
+MISS,n53,3,AI agent,,AI Agent,,AI orchestration vs. AI agents
+MISS,n55,3,agentic AI,,Agentic AI,,"AI orchestration, in contrast, creates the systems that allow different AI agents to communicate, share information, and coordinate their ac"
+MISS,n57,3,manages business processes,,Business Process Management,,"Workflow orchestration automates and manages business processes across multiple systems, ensuring tasks are executed in the right order with"
+MISS,n57,3,workflow orchestration,,Workflow Orchestration,,"Workflow orchestration automates and manages business processes across multiple systems, ensuring tasks are executed in the right order with"
+MISS,n60,3,Zapier,,Zapier AI Guide,,A platform like Zapier bridges the gap by offering both traditional workflow automation and AI orchestration capabilities. You can use it to
+MISS,n65,4,78% of enterprise leaders,,AI Resistance Survey,,"Reduced complexity: Despite what it might seem like from my lengthy explanations, AI orchestration actually simplifies the management of com"
+MISS,n67,4,information silos,,Organizational Silos,,"Facilitated collaboration and knowledge sharing: In many organizations, different departments end up creating their own AI solutions that do"
+MISS,n68,4,workflow management,,Workflow Management,,Faster development cycles: Orchestration accelerates the entire AI lifecycle by automating tasks and providing a centralized platform for ma
+MISS,n68,4,scope creep,,Scope Creep,,Faster development cycles: Orchestration accelerates the entire AI lifecycle by automating tasks and providing a centralized platform for ma
+MISS,n71,5,AI orchestration examples,,AI Orchestration Use Cases,,"Let's go through some concrete AI orchestration examples. Because Zapier integrates with  9,000+ apps, you can build an AI-orchestrated syst"
+MISS,n74,5,automated lead capture,,Build A Scalable Lead Capture System,,"You could build a workflow that uses AI to capture and process leads from multiple advertising platforms, standardizing that lead data (such"
+MISS,n77,5,extract contact data,,Data Extraction,,"You could build an agent that automates that entire pre-meeting scramble. It could extract contact data, customer history, and company data "
+MISS,n80,5,continuously building out your knowledge base,,Build Knowledge Base Documentation,,"You could build an agent that acts as the first line of defense, tackling common, rinse-and-repeat support requests. It would learn from eac"
+MISS,n83,5,project management platforms,,Best AI Project Management Tools,,"With so many project management platforms to keep track of, expecting your people to notice a tiny yet potentially catastrophic adjustment s"
+MISS,n93,6,customer journey,,Customer Journey Mapping,,"For example, you might start by orchestrating just the lead qualification part of your sales process, rather than trying to automate the ent"
+MISS,n94,6,integrated apps,,What Is iPaaS,,"Tip: Be sure to log everything—every input, output, error message, processing time, etc. You need receipts for when something inevitably bre"
+MISS,n99,6,data formats and structures,,Structured vs. Unstructured Data,,Standardizing data formats and structures
+MISS,n129,6,RevOps,,Revenue Operations,,RevOps professionals who understand the processes being orchestrated
+MISS,n131,6,comprehensive training,,AI Training For Employees,,Provide comprehensive training and documentation so everyone knows their role in the orchestration ecosystem. This isn't just a one-time thi
+MISS,n134,6,agentic AI,,Agentic AI,,"So, before you let your orchestration setup go full Skynet, you need to create a stable foundation. First, establish basic, rule-based workf"
+MISS,n153,9,Automation vs. AI: What's the difference?,,Automation vs. AI,,Automation vs. AI: What's the difference?
+MISS,n154,9,How RevOps professionals use AI and automation,,Revops AI Automation,,How RevOps professionals use AI and automation
+HIT,n155,9,AIOps: What is it & how can you use it?,AIOps,Aiops,,AIOps: What is it & how can you use it?
+MISS,n156,9,Make AI your new assistant,,Make AI Your New Assistant,,Make AI your new assistant
+MISS,n157,9,How to orchestrate AI workflows in 7 steps with Zapier,,AI Orchestration Workflows,,How to orchestrate AI workflows in 7 steps with Zapier
+MISS,n158,9,What is data orchestration?,,Data Orchestration,,What is data orchestration?
+MISS,n159,9,What is cloud orchestration?,,Cloud Orchestration,,What is cloud orchestration?
+"EXTRA (page is theirs, other paragraph)",n5,0,,What is AI orchestration?,AI Orchestration Workflows,,What is AI orchestration?
+"EXTRA (page is theirs, other paragraph)",n7,0,,AI orchestration vs. related concepts,AI Agent Orchestration,,AI orchestration vs. related concepts
+"EXTRA (page is theirs, other paragraph)",n9,0,,Examples of AI orchestration,AI Orchestration Use Cases,,Examples of AI orchestration
+"EXTRA (page is theirs, other paragraph)",n12,0,,Getting started with AI orchestration,Workflow Orchestration,,Getting started with AI orchestration
+EXTRA,n17,1,,orchestration tools,AI Orchestration Tools,,That sprawl is often intentional. A Zapier survey showed that 44% of enterprises run multiple AI vendors simultaneously to spread risk. But 
+EXTRA,n30,2,,AI orchestration platform,Zapier AI Orchestration Platform,,"This sounds complicated, because it is, but Zapier is an AI orchestration platform that takes care of all the AI integration on the backend,"
+"EXTRA (page is theirs, other paragraph)",n84,5,,build a workflow,Workflow Automation,,"You could build a workflow that automatically logs every important change across your project tools in one central, easy-to-find place. That"
+EXTRA,n86,5,,AI-powered customer service,AI In Customer Service,,Great customer service starts with meaningful conversations. (At least that's what the inspirational poster tacked up in the break room says
+EXTRA,n92,6,,proof of concept,Proof Of Concept,,Begin with a pilot project focused on one specific workflow that has clear boundaries and measurable outcomes. This allows you to manage the
+EXTRA,n96,6,,data quality,Data Quality Management,,"Bad data makes bad AI. It's like cooking with rotten ingredients. The result will disappoint, no matter how good the recipe."
+EXTRA,n101,6,,AI-ready data,AI Ready Data,,Creating clear documentation of data sources and meanings
+EXTRA,n102,6,,AI security,AI Security,,Setting up appropriate access controls and permissions
+EXTRA,n107,6,,AI metrics,AI Metrics,,"If a workflow succeeds and nobody can trace it, did it really run? Continuously track both system metrics (like processing time, error rates"
+"EXTRA (page is theirs, other paragraph)",n125,6,,AI training for employees,AI Training For Employees,,"Even the most sophisticated AI orchestrator will fail if your team doesn't understand how to use it, maintain it, or build upon it."
+EXTRA,n133,6,,AI guardrails,AI Guardrails Guide,,Dropping a fully autonomous workflow into production without guardrails is like trying to put a professionally applied press-on over a nail 
+EXTRA,n138,7,,Zapier,Introducing Zapier AI Agents,,"On the industry side, platforms like Zapier continue to lower the barrier to entry, making orchestration accessible to builders at every tec"
+"EXTRA (page is theirs, other paragraph)",n147,9,,AI vs. automation,Automation vs. AI,,"Regular automation follows rigid, pre-defined rules (like ""if X happens, do Y""). AI orchestration adds intelligent decision-making on top of"
+EXTRA,n168,9,,Get started,Get Started With Zapier,,Get started

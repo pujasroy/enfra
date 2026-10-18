@@ -146,6 +146,18 @@ def render_html_report(result: RefreshResult, post_title: str, mode_label: str, 
         else "NOT written - contains a generated edit that needs human review first"
     )
 
+    stats = getattr(result, "jev_stats", None)
+    jev_chip = (f'<div class="status-chip">Jev cost: <strong>${stats.cost:.4f}</strong> '
+                f'({stats.total_tokens:,} tokens)</div>') if stats else ""
+    jev_lines = "".join(f"<li>{escape(l)}</li>" for l in stats.lines()) if stats else ""
+    extra_notes = "".join(f"<li>{escape(n)}</li>" for n in getattr(result, "notes", []))
+    inv_delta = escape(getattr(result, "inventory_delta", "") or "")
+    jev_section = (f"""
+  <section>
+    <h2>Jev candidate selection</h2>
+    <ul>{jev_lines}{f"<li>inventory sync: {inv_delta}</li>" if inv_delta else ""}{extra_notes}</ul>
+  </section>""" if (jev_lines or extra_notes) else "")
+
     page = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -245,6 +257,7 @@ def render_html_report(result: RefreshResult, post_title: str, mode_label: str, 
     <div class="status-chip">Needs human review: <strong>{"Yes" if result.requires_review else "No"}</strong></div>
     <div class="status-chip {safety_class}">Safety checks: <strong>{safety_label}</strong></div>
     <div class="status-chip">{escape(write_status)}</div>
+    {jev_chip}
   </div>
 
   <div class="legend">
@@ -274,6 +287,7 @@ def render_html_report(result: RefreshResult, post_title: str, mode_label: str, 
     {rejected_rows if rejected_rows else '<p class="empty">None.</p>'}
   </section>
 
+{jev_section}
   <section>
     <h2>Safety checks</h2>
     <ul>{safety_notes}</ul>

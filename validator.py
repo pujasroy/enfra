@@ -23,7 +23,10 @@ from parser import ParsedPost
 
 MIN_ANCHOR_WORDS = 1
 MAX_ANCHOR_WORDS = 8
-MAX_LINKS_PER_NODE = 1   # keep it simple: at most one new/changed link per node
+# At most this many new/changed links per paragraph. Was 1; real editors
+# sometimes link two terms in one paragraph, so the default is now 2.
+# Override with MAX_LINKS_PER_NODE (term_linker.py reads the same setting).
+MAX_LINKS_PER_NODE = int(__import__("os").environ.get("MAX_LINKS_PER_NODE", "2"))
 
 # --- Cross-node dedup cap ---------------------------------------------------
 # This is the fix for the "lost context" concern: no matter how the LLM

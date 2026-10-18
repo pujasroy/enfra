@@ -14,54 +14,28 @@ Order of operations (matches the numbered list from the conversation):
                                     REMOVE_LINK (no good candidate) - see
                                     link_health.py for why this doesn't need
                                     an LLM call at all.
-  2. candidates.get_all_candidates OR candidates.get_candidates - which
-                                    one depends on how big the site's
-                                    candidate pool is (see
-                                    CANDIDATE_POOL_FILTER_THRESHOLD below).
-                                    Below the threshold: get_all_candidates,
-                                    the FULL real candidate list (every
-                                    page, no scoring/filtering), computed
-                                    once and handed to every node - the LLM
-                                    does 100% of the relevance judgment, not
-                                    a cosine-similarity pre-filter. At or
-                                    above it: get_candidates (similarity +
-                                    lexical blended, per node - see
-                                    candidates.py's module docstring for why
-                                    it's now solid enough to gate the real
-                                    decision, not just dead-link repair),
-                                    so a site with hundreds/thousands of
-                                    posts doesn't put its entire inventory
-                                    into every node's prompt. Either way,
-                                    get_candidates() is ALSO still used by
-                                    step 1.5's dead-link repair below, which
-                                    is a deterministic decision, not an LLM
-                                    one - see link_health.py.
+  2. inventory.Inventory.sync_from_wp - the site's pages as TITLE + META
+                                    DESCRIPTION only (never content, never
+                                    an LLM summary), stored once per site
+                                    and delta-synced each run: new / edited
+                                    / removed pages are detected so cached
+                                    Jev shortlists stay correct.
+  2.5 jev_linker.select_targets   - TypeSafe Jev narrows the whole inventory
+                                    to a pick per node, in three stages
+                                    (section shortlist -> top 10 -> yes/no +
+                                    final pick). Replaces the MiniLM
+                                    embedding retrieval in candidates.py,
+                                    which is no longer used here. Headings
+                                    and CTAs are never linked; nodes with a
+                                    dead link are always considered so step
+                                    1.5 can repair them from Jev's pick.
   3. llm_proposer_minimax.propose_edits_for_nodes_batch - real MiniMax call
                                     (all eligible nodes in ONE request per
-                                    post, not one call per node - see the
-                                    comment above nodes_needing_llm below),
-                                    proposes structured edits only, for
-                                    nodes NOT already handled by step 1.5.
-                                    Same call shape as the also-still-
-                                    present llm_proposer_gemini.py and
-                                    llm_proposer_groq.py - swap the import
-                                    below to go back to either for the
-                                    interlinking decision itself. Switched
-                                    from Groq to MiniMax because Groq's
-                                    free-tier daily quota (shared across
-                                    EVERY call against one model, including
-                                    page_summarizer.py's) was observed
-                                    stalling a real run for ~1700 seconds
-                                    mid-refresh; MiniMax is paid (small
-                                    per-call cost, see llm_proposer_minimax.py's
-                                    module docstring) with no such daily cap.
-                                    (page_summarizer.py's candidate-excerpt
-                                    generation is a SEPARATE choice of
-                                    provider - see its own module docstring
-                                    - independent of this one, and is left
-                                    on Groq since those calls are cheap,
-                                    already cached, and unaffected by this
-                                    switch.)
+                                    post), proposes structured edits only.
+                                    It now sees just Jev's pick (plus up to
+                                    2 other pages Jev rated "keep") for
+                                    each node, and nodes where Jev said
+                                    "none" are never sent at all.
   4. validator.validate_all      - deterministic accept/reject, resolves real hrefs
   5. patcher.apply_all           - surgical DOM patch, nothing else touched
   6. safety checks + wp.push_post_html - abort on mismatch, else write with
@@ -77,34 +51,22 @@ let the writer approve."
 from __future__ import annotations
 import os
 from dataclasses import dataclass, field
-from typing import List, Dict, Tuple
+from typing import List, Dict, Tuple, Optional
 from urllib.parse import urlparse
 
 from parser import parse_post
-from candidates import get_candidates, get_all_candidates
 from llm_proposer_minimax import propose_edits_for_nodes_batch
 from link_health import find_broken_links, build_fix_for_broken_link
+from inventory import Inventory, Page
+from jev_linker import select_targets, JevStats, NodeDecision
+import site_anchors
 
-# Once a site's real candidate pool (every page wp.list_candidate_pages()
-# returns) is at or above this many pages, refresh_internal_links() stops
-# handing the LLM get_all_candidates()'s full, unscored inventory and
-# switches to candidates.get_candidates()'s similarity+lexical shortlist
-# per node instead - see this module's docstring point 2. Below the
-# threshold, get_all_candidates() stays the default specifically because
-# it's the MORE accurate choice when it's affordable: 100% of relevance
-# judgment stays with the LLM rather than a pre-filter's. 60 is a
-# deliberately conservative line (comfortably past Enfra's own ~20-30
-# posts, so nothing about today's real usage changes) rather than a
-# number tuned against a cost curve - see
-# test_candidate_filter_tuning.py's benchmark section for the actual
-# token-cost numbers behind why this needs to exist at all once a pool
-# gets into the hundreds.
-CANDIDATE_POOL_FILTER_THRESHOLD = int(
-    os.environ.get("CANDIDATE_POOL_FILTER_THRESHOLD", "60")
-)
+# MiniMax anchors longer than this are rejected before validation - real
+# editors link short terms (Zapier's average is ~3 words).
+MAX_ANCHOR_WORDS = int(os.environ.get("MAX_ANCHOR_WORDS", "5"))
 from validator import validate_all
 from patcher import apply_all
-from models import ValidatedEdit, LinkProposal, Operation
+from models import ValidatedEdit, LinkProposal, Operation, Candidate
 from wp_client import WordPressClient
 
 
@@ -125,6 +87,61 @@ class RefreshResult:
     # asked to preview this" apart from "this needed a human regardless of
     # what you asked for".
     requires_review: bool = False
+    # Jev usage for this refresh (tokens + $ per stage) and its per-node
+    # decisions, for the review UI / reports / cost tracking.
+    jev_stats: Optional[JevStats] = None
+    jev_decisions: Dict[str, NodeDecision] = field(default_factory=dict)
+    inventory_delta: str = ""
+    notes: List[str] = field(default_factory=list)
+    inventory: Optional[Inventory] = None
+
+    def to_json(self) -> Dict:
+        """Everything needed to score / debug a run later (score_against_gold.py)."""
+        inv = self.inventory
+
+        def url(pid):
+            p = inv.get(pid) if inv else None
+            return p.url if p else None
+
+        return {
+            "post_id": self.post_id,
+            "original_html": self.original_html,
+            "new_html": self.new_html,
+            "requires_review": self.requires_review,
+            "inventory_delta": self.inventory_delta,
+            "notes": self.notes,
+            "edits": [{"node_id": e.node_id, "operation": e.operation.value,
+                       "anchor": e.new_anchor_text, "href": e.new_href,
+                       "was_anchor": e.match_anchor_text, "was_href": e.match_href,
+                       "requires_review": e.requires_review, "reason": e.reason}
+                      for e in self.applied_edits],
+            "rejected": [{"node_id": p.node_id, "operation": p.operation.value,
+                          "anchor": p.new_anchor_text, "target_url": url(p.target_post_id),
+                          "reason": r} for p, r in self.rejected],
+            "jev": {nid: {"target_url": d.target.url if d.target else None,
+                          "offered_urls": [p.url for p in d.targets],
+                          "finalist_urls": [url(x) for x in d.finalists],
+                          "relevance_by_url": {url(k): v for k, v in d.relevance.items()},
+                          "pick_url": url(d.pick) if d.pick is not None else None,
+                          "confidence": d.confidence, "requires_review": d.requires_review,
+                          "reason": d.reason, "section": d.section, "source": d.source,
+                          "term_links": [{"anchor": t.anchor, "url": t.page.url, "score": t.score}
+                                         for t in d.term_links]}
+                    for nid, d in self.jev_decisions.items()},
+            "shortlists": ({str(k): [url(x) for x in v] for k, v in self.jev_stats.shortlists.items()}
+                           if self.jev_stats else {}),
+            "term_trace": ({nid: [{**t, "candidates": [url(x) for x in t["candidates"]],
+                                   "fit": {url(k): v for k, v in t["fit"].items()},
+                                   "best": url(t["best"]) if t["best"] is not None else None}
+                                  for t in ts]
+                            for nid, ts in self.jev_stats.term_trace.items()} if self.jev_stats else {}),
+            "linked_term_urls": sorted({t.page.url for d in self.jev_decisions.values() for t in d.term_links}),
+            "jev_stats": self.jev_stats.lines() if self.jev_stats else [],
+        }
+
+
+def _to_candidate(page: Page) -> Candidate:
+    return Candidate(target_post_id=page.id, title=page.title, url=page.url, excerpt=page.meta)
 
 
 def _run_safety_checks(
@@ -181,8 +198,9 @@ def _run_safety_checks(
 def refresh_internal_links(
     post_id: int,
     wp: WordPressClient,
-    page_titles: Dict[int, str],
+    page_titles: Optional[Dict[int, str]] = None,   # no longer needed: titles come from the inventory
     dry_run: bool = False,
+    inventory: Optional[Inventory] = None,
 ) -> RefreshResult:
     # STEP 1: parse
     original_html = wp.fetch_post_html(post_id)
@@ -192,93 +210,73 @@ def refresh_internal_links(
     # apart. Derived from this post's own permalink rather than hardcoded.
     site_domain = wp.resolve_permalink(post_id)
 
-    # STEP 1.5 + 2 + 3: for each node, first check for dead EXISTING
-    # links (the edge case) - if found, skip the LLM for this node and
-    # decide the fix deterministically. Otherwise, fall through to the
-    # normal candidate + LLM flow.
-    #
-    # TWO different candidate sources, deliberately kept separate:
-    #   - all_candidates (get_all_candidates): the FULL real candidate
-    #     list, no embedding/scoring/cutoff, SAME list reused for every
-    #     node - only built/used at all when the pool is small enough
-    #     (below CANDIDATE_POOL_FILTER_THRESHOLD) that 100% of relevance
-    #     judgment can safely stay with the LLM, not a pre-filter's.
-    #   - get_candidates() (similarity + lexical blended, per node): used
-    #     for step 1.5's dead-link auto-repair below REGARDLESS of pool
-    #     size (that's a deterministic, non-LLM decision - see
-    #     link_health.py's docstring - it always needs the single
-    #     best-ranked match, never the full list). ALSO becomes the main
-    #     candidate source for the LLM path itself once the pool is at or
-    #     above the threshold - see module docstring and
-    #     CANDIDATE_POOL_FILTER_THRESHOLD above.
-    proposals: List[LinkProposal] = []
-    pool_size = len(wp.list_candidate_pages())
-    use_filtered_candidates = pool_size >= CANDIDATE_POOL_FILTER_THRESHOLD
-    # Only pay for get_all_candidates() - which summarizes/embeds-worth
-    # nothing itself, but DOES call get_or_generate_summary() for every
-    # single page - when the pool is small enough that we're actually
-    # going to use its output. Past the threshold, per-node
-    # get_candidates() calls below generate summaries for only the pages
-    # that end up relevant to each node, not the whole inventory up front.
-    all_candidates = (
-        None if use_filtered_candidates
-        else get_all_candidates(wp, page_titles, exclude_post_id=post_id)
-    )
-    # Nodes that need an LLM opinion are collected here instead of being
-    # sent one at a time. propose_edits_for_nodes_batch() already accepts
-    # any number of (node, candidates) pairs in a single request (see its
-    # docstring) - calling it once per node was just an earlier, simpler
-    # way to wire it up, and it has a real cost: any provider's free tier
-    # (Groq's or Gemini's) caps requests per minute/day, and a real post
-    # commonly has more linkable nodes than that per-minute cap allows, so
-    # a per-node loop can blow the quota before it gets through the first
-    # paragraph or two. Batching every eligible node into ONE call per
-    # post keeps this comfortably under the limit regardless of how many
-    # nodes a post has.
-    nodes_needing_llm: List[Tuple] = []
+    # STEP 2: inventory (titles + metas), delta-synced against WordPress.
+    inv = inventory or Inventory.for_site(wp.base_url)
+    delta = inv.sync_from_wp(wp)
+    site_key = urlparse(wp.base_url).netloc or wp.base_url
+
+    # STEP 1.5 (detect): dead existing links per node. Found first so those
+    # nodes are always sent through Jev, even headings, for a repair target.
+    broken_by_node = {}
     for node in parsed.nodes:
-        # all_nodes_in_order=parsed.nodes is passed to EVERY get_candidates()
-        # call below (not just the LLM path) so its context-window
-        # retrieval (see candidates.py docstring point 4) benefits the
-        # deterministic dead-link repair path too - a dead link's own node
-        # text deserves the same widened query as any other node's.
         broken = find_broken_links(node, wp, site_domain)
         if broken:
-            # Deterministic path - no LLM call for this node at all.
-            similarity_ranked = get_candidates(
-                node, wp, page_titles, all_nodes_in_order=parsed.nodes, exclude_post_id=post_id
-            )
-            for broken_link in broken:
-                fix = build_fix_for_broken_link(node, broken_link, similarity_ranked)
+            broken_by_node[node.node_id] = broken
+
+    # STEP 2.5: Jev picks per node. If Jev is unreachable we change NOTHING
+    # (not even dead-link removals) rather than guess.
+    try:
+        decisions, jev_stats = select_targets(
+            parsed, post_id, inv, site_key, force_node_ids=broken_by_node.keys(),
+            site_anchors=site_anchors.load(site_key, exclude_source=post_id),
+        )
+    except Exception as exc:
+        return RefreshResult(
+            post_id=post_id, original_html=original_html, new_html=original_html,
+            safety_check_notes=["No edits: Jev candidate selection failed."],
+            inventory_delta=delta.summary(),
+            notes=[f"Jev unavailable ({type(exc).__name__}: {exc}). Nothing was changed."],
+        )
+
+    proposals: List[LinkProposal] = []
+    pre_rejected: List[Tuple[LinkProposal, str]] = []
+    nodes_needing_llm: List[Tuple] = []
+    for node in parsed.nodes:
+        d = decisions.get(node.node_id)
+
+        # STEP 3a: term links - the anchor is a verbatim term Jev matched to
+        # the page that explains it. Deterministic INJECTION, no LLM.
+        for t in (d.term_links if d else []):
+            proposals.append(LinkProposal(
+                node_id=node.node_id, operation=Operation.INJECTION,
+                new_anchor_text=t.anchor, target_post_id=t.page.id,
+                reason=f'Term link: "{t.anchor}" -> {t.page.title} (Jev fit {t.score:.2f})',
+            ))
+
+        # STEP 1.5 (repair): deterministic, no LLM. Jev's pick -> URL_REPLACE,
+        # no pick -> REMOVE_LINK.
+        if node.node_id in broken_by_node:
+            repair = [_to_candidate(d.target)] if d and d.target else []
+            for broken_link in broken_by_node[node.node_id]:
+                fix = build_fix_for_broken_link(node, broken_link, repair)
                 if fix is not None:
                     proposals.append(fix)
             continue
 
-        # Below the threshold, every node shares the one precomputed
-        # all_candidates list (the original behavior). At/above it, each
-        # node gets its OWN similarity+lexical shortlist - necessarily
-        # different per node, since get_candidates() scores against that
-        # node's specific (context-widened) text.
-        node_candidates = (
-            get_candidates(
-                node, wp, page_titles, all_nodes_in_order=parsed.nodes, exclude_post_id=post_id
-            )
-            if use_filtered_candidates else all_candidates
-        )
-        if not node_candidates:
+        # STEP 3b: fallback - a paragraph no term covered, where Jev is very
+        # sure about a page. MiniMax picks the anchor.
+        if d is None or d.source != "fallback" or d.target is None:
             continue
-        nodes_needing_llm.append((node, node_candidates))
+        nodes_needing_llm.append((node, [_to_candidate(p) for p in d.targets]))
 
     if nodes_needing_llm:
-        # all_nodes_in_order=parsed.nodes lets the prompt give each node a
-        # bit of surrounding-paragraph CONTEXT (see build_batch_user_prompt,
-        # defined in llm_proposer_gemini.py and shared/imported by
-        # llm_proposer_groq.py - see that file's docstring) - the model can
-        # then judge whether a
-        # candidate, or an EXISTING link already in the node, still fits
-        # the actual surrounding discussion, instead of judging one
-        # isolated sentence in a vacuum.
-        proposals.extend(propose_edits_for_nodes_batch(nodes_needing_llm, all_nodes_in_order=parsed.nodes))
+        for p in propose_edits_for_nodes_batch(nodes_needing_llm, all_nodes_in_order=parsed.nodes):
+            words = len((p.generated_text or p.new_anchor_text or "").split())
+            if words > MAX_ANCHOR_WORDS:
+                pre_rejected.append((p, f"Anchor has {words} words (max {MAX_ANCHOR_WORDS}) - "
+                                        "editors link short terms, not clauses."))
+            else:
+                proposals.append(p)
 
     # STEP 4: validate every proposal deterministically. validate_all now
     # takes the whole ParsedPost (not just a node_id -> LinkableNode dict) -
@@ -287,6 +285,16 @@ def refresh_internal_links(
     # before that ever reaches the patcher - see validator.py's
     # _check_anchor_is_patchable.
     accepted, rejected = validate_all(proposals, parsed, wp, current_post_id=post_id)
+    rejected = pre_rejected + rejected
+
+    # A Jev pick flagged for review (low confidence / borderline relevance /
+    # pick and relevance disagree) makes every edit on that node need a
+    # human look - same gate as the GENERATED_* ops below.
+    for e in accepted:
+        d = decisions.get(e.node_id)
+        if d is not None and d.requires_review:
+            e.requires_review = True
+            e.reason = (e.reason + " " if e.reason else "") + f"[Jev review: {d.reason}]"
 
     # STEP 5: patch only what was accepted
     new_html = apply_all(parsed, accepted) if accepted else original_html
@@ -314,6 +322,10 @@ def refresh_internal_links(
         safety_check_passed=safety_ok,
         safety_check_notes=safety_notes,
         requires_review=requires_review,
+        jev_stats=jev_stats,
+        jev_decisions=decisions,
+        inventory_delta=delta.summary(),
+        inventory=inv,
     )
 
     if dry_run or requires_review:

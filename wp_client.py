@@ -86,6 +86,7 @@ class WordPressClient:
         # run. Invalidated on push_post_html() since that can change the
         # very content this cache holds.
         self._candidate_pages_cache: Optional[List[Dict]] = None
+        self._inventory_cache: Optional[List[Dict]] = None
 
     def _get(self, path: str, **params) -> Dict:
         r = requests.get(f"{self.base_url}{path}", params=params, auth=self.auth, timeout=10)
@@ -214,3 +215,49 @@ class WordPressClient:
             for p in all_posts
         ]
         return self._candidate_pages_cache
+
+    # Only the fields the inventory needs - no content, so listing a
+    # 4,000-post site moves kilobytes per page of results, not megabytes.
+    _INVENTORY_FIELDS = "id,link,title,excerpt,modified,status,yoast_head_json,meta_description"
+
+    def list_inventory(self) -> List[Dict]:
+        """
+        Lightweight listing for inventory.py: id, link, title, excerpt,
+        modified date, and the SEO meta description when an SEO plugin
+        exposes one (Yoast's yoast_head_json is on the posts endpoint by
+        default). Never fetches post content. Same pagination and safety
+        cap as list_candidate_pages().
+        """
+        if self._inventory_cache is not None:
+            return self._inventory_cache
+        out: List[Dict] = []
+        page = 1
+        while True:
+            r = requests.get(
+                f"{self.base_url}/wp-json/wp/v2/posts",
+                params={"per_page": _CANDIDATE_PAGE_SIZE, "page": page,
+                        "_fields": self._INVENTORY_FIELDS},
+                auth=self.auth,
+                timeout=20,
+            )
+            if page > 1 and r.status_code == 400:
+                break
+            r.raise_for_status()
+            batch = r.json()
+            if not batch:
+                break
+            out.extend(p for p in batch if p.get("status", "publish") == "publish")
+            total = r.headers.get("X-WP-TotalPages")
+            if (total and page >= int(total)) or len(batch) < _CANDIDATE_PAGE_SIZE:
+                break
+            page += 1
+            if page > _MAX_CANDIDATE_PAGES:
+                print(f"  [wp_client] inventory hit the {_MAX_CANDIDATE_PAGES}-page cap - stopping early.")
+                break
+        self._inventory_cache = out
+        return out
+
+    def live_permalinks(self) -> set:
+        """Every published post's current URL - what link_health checks against."""
+        return {p.get("link") for p in self.list_inventory()}
+

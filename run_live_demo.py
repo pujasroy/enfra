@@ -45,7 +45,8 @@ from wp_client import WordPressClient
 from pipeline import refresh_internal_links
 from render_report import render_html_report
 
-BASE_URL = "http://127.0.0.1:8000"
+import os
+BASE_URL = os.environ.get("WP_BASE_URL", "http://127.0.0.1:8000")
 REPORT_PATH = "demo_report.html"
 
 
@@ -81,7 +82,11 @@ def main():
 
     try:
         wp = WordPressClient(base_url=BASE_URL)
-        page_titles = _fetch_page_titles(BASE_URL)
+        # Only this post's title is needed for display - candidate titles
+        # now come from the inventory (titles + metas), not from here.
+        r = requests.get(f"{BASE_URL}/wp-json/wp/v2/posts/{post_id}", timeout=10)
+        r.raise_for_status()
+        page_titles = {post_id: r.json()["title"]["rendered"]}
     except requests.ConnectionError:
         print(f"Could not reach {BASE_URL} - is local_wp_server.py running in another terminal?")
         sys.exit(1)
@@ -90,7 +95,15 @@ def main():
     print(f"Refreshing internal links for post {post_id}: {title!r}")
     print(f"Mode: {'LIVE - will write to WordPress' if live else 'DRY RUN - preview only, nothing written'}\n")
 
-    result = refresh_internal_links(post_id, wp, page_titles, dry_run=dry_run)
+    result = refresh_internal_links(post_id, wp, dry_run=dry_run)
+
+    for note in result.notes:
+        print(f"!! {note}")
+    if result.jev_stats:
+        print(f"--- Jev candidate selection (inventory: {result.inventory_delta}) ---")
+        for line in result.jev_stats.lines():
+            print(f"  {line}")
+        print()
 
     print(f"--- Accepted edits: {len(result.applied_edits)} ---")
     for e in result.applied_edits:
@@ -123,6 +136,11 @@ def main():
     # how the highlighting is derived.
     mode_label = "LIVE - written to WordPress" if live else "DRY RUN - preview only"
     render_html_report(result, title, mode_label, report_path)
+    import json
+    json_path = os.path.splitext(report_path)[0] + ".json"
+    with open(json_path, "w", encoding="utf-8") as fh:
+        json.dump(result.to_json(), fh, indent=1)
+    print(f"Run data (for score_against_gold.py) written to {json_path}")
     print(f"\nVisual before/after written to {report_path} - open it in your browser.")
 
 

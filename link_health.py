@@ -10,10 +10,11 @@ entirely with deterministic checks, no LLM involved, because "is this URL
 still alive" is a factual question code can just answer directly.
 
 Two kinds of links need two different checks:
-  - INTERNAL links (pointing at one of our own WordPress posts): checked
-    against wp.list_candidate_pages() - if the target post no longer
-    exists there, it's dead.
-  - EXTERNAL links (pointing off-site): checked with a real HTTP request.
+  - INTERNAL links that are current posts in the inventory: alive, no
+    request needed. Any other http(s) link - internal non-post pages
+    (/pricing, /contact) or external sites - gets a real HTTP request, and
+    only a 404/410 counts as dead. "#section" anchors, mailto: and tel:
+    links are never checked or touched.
     Needs network access - same caveat as candidates.py's embedding
     download: this will work fine on a normal machine, not inside a
     network-restricted sandbox.
@@ -31,7 +32,7 @@ isn't a judgment call, it's just a rule.
 
 from __future__ import annotations
 from typing import List, Optional
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin, urldefrag
 
 from models import ExistingLink, LinkableNode, LinkProposal, Operation, Candidate
 from wp_client import WordPressClient
@@ -72,36 +73,44 @@ def _is_trackable_content_link(href: str) -> bool:
     return not any(marker in path for marker in _NON_CONTENT_PATH_MARKERS)
 
 
-def _internal_link_is_alive(href: str, wp: WordPressClient, site_domain: str) -> bool:
-    """
-    An internal link is alive if its href matches the CURRENT permalink of
-    some real, published post. We don't try to parse the post id out of
-    the URL (fragile) - instead we just check the href against the live
-    set of real permalinks WordPress reports right now.
-    """
-    live_permalinks = {page["url"] for page in wp.list_candidate_pages()}
-    return href in live_permalinks
+# Hrefs that are never "dead links" in the sense this module means: jumps
+# within the same page (table-of-contents anchors like "#faq"), and
+# non-HTTP schemes. These are skipped entirely - never rewritten, never
+# removed.
+_SKIP_PREFIXES = ("#", "mailto:", "tel:", "javascript:", "sms:", "data:")
+
+# One HTTP verdict per URL per process - a post often links the same CTA
+# or homepage several times, and a refresh run checks many posts.
+_HTTP_VERDICTS: dict = {}
 
 
-def _external_link_is_alive(href: str, timeout_seconds: float = 5.0) -> bool:
+def _http_alive(url: str, timeout_seconds: float = 6.0) -> bool:
     """
-    Real HTTP check for an off-site link. Requires actual network access -
-    will fail/skip gracefully inside a network-restricted sandbox, same
-    caveat as the embeddings model download in candidates.py.
+    Real request. Only a definite "gone" answer (404 / 410) counts as dead.
+    Anything else - 2xx/3xx, 401/403 (gated pages), 429, 5xx, timeouts,
+    no network - is treated as ALIVE, because wrongly removing a working
+    link is far worse than leaving a dead one for the next run to catch.
     """
+    if url in _HTTP_VERDICTS:
+        return _HTTP_VERDICTS[url]
+    alive = True
     try:
         import requests
-        resp = requests.head(href, timeout=timeout_seconds, allow_redirects=True)
-        # Some servers don't support HEAD properly - fall back to GET if so.
-        if resp.status_code >= 400:
-            resp = requests.get(href, timeout=timeout_seconds, allow_redirects=True)
-        return resp.status_code < 400
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; EnfraLinkCheck/1.0)"}
+        resp = requests.head(url, timeout=timeout_seconds, allow_redirects=True, headers=headers)
+        if resp.status_code in (405, 501) or resp.status_code >= 400:
+            # some servers reject HEAD - confirm with GET before deciding
+            resp = requests.get(url, timeout=timeout_seconds, allow_redirects=True, headers=headers, stream=True)
+            resp.close()
+        alive = resp.status_code not in (404, 410)
     except Exception:
-        # Timeout, DNS failure, connection refused, etc. - treat as dead.
-        # Fails SAFE: an unreachable check means we treat the link as
-        # broken and let it flow into the same deterministic
-        # replace-or-remove decision, rather than silently trusting it.
-        return False
+        alive = True
+    _HTTP_VERDICTS[url] = alive
+    return alive
+
+
+def _normalise(url: str) -> str:
+    return urldefrag(url)[0].rstrip("/")
 
 
 def find_broken_links(
@@ -110,31 +119,41 @@ def find_broken_links(
     site_domain: str,
 ) -> List[ExistingLink]:
     """
-    Returns the subset of this node's existing links that are dead.
-    Called once per node, before deciding whether this node needs a
-    deterministic fix (see build_fix_for_broken_link below) instead of
-    going through the normal candidate-generation + LLM flow.
+    Returns the subset of this node's existing links that are DEFINITELY
+    dead. Called once per node, before deciding whether this node needs a
+    deterministic fix (see build_fix_for_broken_link below).
+
+      - "#section" anchors, mailto:, tel: ... -> skipped, never dead
+      - relative hrefs ("/blog/x/") -> resolved against the site first
+      - internal URL that IS a current post in the inventory -> alive
+      - anything else (internal non-post pages like /pricing, /contact,
+        a resources hub, or any external URL) -> real HTTP check, and only
+        404/410 counts as dead (see _http_alive)
+
+    The old rule - "internal link not in the post inventory = dead" - wrongly
+    flagged table-of-contents anchors and on-site CTA pages, which this
+    replaces.
     """
+    if hasattr(wp, "live_permalinks"):
+        live = {_normalise(u) for u in wp.live_permalinks() if u}
+    else:
+        live = {_normalise(p["url"]) for p in wp.list_candidate_pages()}
+
     broken = []
     for link in node.existing_links:
-        if not link.href:
+        href = (link.href or "").strip()
+        if not href or href.lower().startswith(_SKIP_PREFIXES):
+            continue
+        url = urljoin(site_domain, href) if not urlparse(href).scheme else href
+        if urlparse(url).scheme not in ("http", "https"):
             continue
 
-        internal = _is_internal(link.href, site_domain)
-
-        # Same-domain nav/structural links (homepage, author bio, category
-        # archives, feeds) are never candidates for the dead-link check -
-        # see _is_trackable_content_link's docstring for why. Skip them
-        # entirely, same as if they weren't in existing_links at all.
-        if internal and not _is_trackable_content_link(link.href):
-            continue
-
-        alive = (
-            _internal_link_is_alive(link.href, wp, site_domain)
-            if internal
-            else _external_link_is_alive(link.href)
-        )
-        if not alive:
+        internal = _is_internal(url, site_domain)
+        if internal and not _is_trackable_content_link(url):
+            continue  # homepage, archives, feeds
+        if internal and _normalise(url) in live:
+            continue  # a current post - alive
+        if not _http_alive(url):
             broken.append(link)
     return broken
 

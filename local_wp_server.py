@@ -76,7 +76,9 @@ def _load_state() -> Dict[int, Dict]:
     path = STATE_PATH if os.path.exists(STATE_PATH) else SEED_PATH
     with open(path) as f:
         posts = json.load(f)
-    return {p["id"]: p for p in posts}
+    # Some seeds (e.g. zapier_seed_data.json) store ids as strings; the
+    # routes look posts up by int, so normalise here.
+    return {int(p["id"]): {**p, "id": int(p["id"])} for p in posts}
 
 
 def _save_state(posts_by_id: Dict[int, Dict]) -> None:
@@ -105,6 +107,9 @@ def _post_response(p: Dict) -> Dict:
         "title": {"rendered": p["title"]},
         "content": {"raw": p["content_raw"], "rendered": p["content_raw"]},
         "excerpt": {"rendered": p.get("excerpt") or _make_excerpt(p["content_raw"])},
+        "modified": p.get("modified", ""),
+        # Real WordPress with Yoast exposes the SEO meta description here.
+        "yoast_head_json": {"description": p.get("meta_description", "")},
     }
 
 
@@ -134,7 +139,8 @@ def update_post(post_id: int, body: Dict):
 
 
 @app.get("/wp-json/wp/v2/posts")
-def list_posts(response: Response, per_page: int = Query(default=10), page: int = Query(default=1)):
+def list_posts(response: Response, per_page: int = Query(default=10), page: int = Query(default=1),
+               _fields: str = Query(default="")):
     """
     Real WordPress paginates (per_page capped at 100 server-side) and
     reports X-WP-TotalPages so a client knows when to stop - see
@@ -155,7 +161,11 @@ def list_posts(response: Response, per_page: int = Query(default=10), page: int 
     response.headers["X-WP-TotalPages"] = str(total_pages)
     response.headers["X-WP-Total"] = str(len(all_posts))
     start = (page - 1) * per_page
-    return [_post_response(p) for p in all_posts[start : start + per_page]]
+    rows = [_post_response(p) for p in all_posts[start : start + per_page]]
+    if _fields:  # real WP supports ?_fields= to trim the payload
+        keep = {f.strip() for f in _fields.split(",")}
+        rows = [{k: v for k, v in r.items() if k in keep} for r in rows]
+    return rows
 
 
 @app.get("/wp-json/wp/v2/posts/{post_id}/revisions")

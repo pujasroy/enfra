@@ -92,7 +92,29 @@ MINIMAX_BASE_URL = "https://api.minimax.io/v1"
 # model is preferred.
 MINIMAX_MODEL = os.environ.get("MINIMAX_MODEL", "MiniMax-M2.7")
 
-_MINIMAX_SYSTEM_PROMPT = BATCH_SYSTEM_PROMPT + _SCHEMA_INSTRUCTIONS
+# Anchor-style rules added after scoring runs against a real editor's links
+# (score_against_gold.py): long invented anchors and edits to links that
+# don't exist were the main failure modes. MiniMax is now only a fallback
+# for paragraphs where Jev is very sure about a page but no term matched.
+ANCHOR_STYLE_RULES = """
+
+ANCHOR STYLE (strict - these override anything above):
+  - An anchor is 1-4 words: a noun phrase naming the concept the target page
+    explains, copied exactly from the node's text. Never link a whole clause,
+    a verb phrase, or a sentence fragment.
+  - Use INJECTION whenever any 1-4 word phrase in the node names the target
+    page's concept. Use a GENERATED operation only if no such phrase exists,
+    and keep generated anchors to 4 words or fewer.
+  - Use STRING_REPLACE / URL_REPLACE / URL_STRING_REPLACE / GENERATED_REPLACE
+    ONLY when that node's EXISTING LINKS list is non-empty, and only for a
+    link that appears in it exactly. Never invent an existing link.
+  - If no short phrase in the node genuinely names what the target page is
+    about, propose nothing for that node.
+"""
+_MINIMAX_SYSTEM_PROMPT = BATCH_SYSTEM_PROMPT + _SCHEMA_INSTRUCTIONS + ANCHOR_STYLE_RULES
+# Bump when the prompt changes so cached proposals from an older prompt are
+# not reused (llm_proposal_cache keys on this, not on the prompt text).
+_PROMPT_VERSION = "anchor-style-v1"
 
 _MAX_ATTEMPTS = 5
 _BASE_BACKOFF_SECONDS = 3
@@ -422,7 +444,7 @@ def propose_edits_for_nodes_batch(
     cache_hits = 0
 
     for node, cands in nodes_and_candidates:
-        key = llm_proposal_cache.cache_key(MINIMAX_MODEL, node, cands)
+        key = llm_proposal_cache.cache_key(f"{MINIMAX_MODEL}|{_PROMPT_VERSION}", node, cands)
         cached = llm_proposal_cache.get_cached(key)
         if cached is not None:
             all_proposals.extend(cached)
@@ -462,7 +484,7 @@ def propose_edits_for_nodes_batch(
         # node's result even if it ends up batched differently next time.
         for node, cands in batch:
             node_proposals = [p for p in proposals if p.node_id == node.node_id]
-            key = llm_proposal_cache.cache_key(MINIMAX_MODEL, node, cands)
+            key = llm_proposal_cache.cache_key(f"{MINIMAX_MODEL}|{_PROMPT_VERSION}", node, cands)
             llm_proposal_cache.store(key, node_proposals)
             all_proposals.extend(node_proposals)
 
