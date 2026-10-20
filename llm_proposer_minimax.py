@@ -102,19 +102,26 @@ ANCHOR STYLE (strict - these override anything above):
   - An anchor is 1-4 words: a noun phrase naming the concept the target page
     explains, copied exactly from the node's text. Never link a whole clause,
     a verb phrase, or a sentence fragment.
-  - Use INJECTION whenever any 1-4 word phrase in the node names the target
-    page's concept. Use a GENERATED operation only if no such phrase exists,
-    and keep generated anchors to 4 words or fewer.
+  - Use INJECTION when a 1-4 word phrase in the node clearly names the target
+    page's concept (e.g. "content decay" for a content-decay guide).
+  - REWORDING: if the node talks about the target's concept but only in loose
+    words (e.g. "pages losing traction" for a content-decay guide), use
+    GENERATED_INJECTION: existing_plain_text = that exact phrase from the node
+    (at most 6 words), generated_text = a 2-4 word rewording that names the
+    concept the way the target page does (e.g. "decaying content pages").
+    The sentence must keep its meaning, read naturally and stay grammatical
+    with the new words; keep the original capitalisation style. An editor
+    reviews every rewording before it is published.
   - Use STRING_REPLACE / URL_REPLACE / URL_STRING_REPLACE / GENERATED_REPLACE
     ONLY when that node's EXISTING LINKS list is non-empty, and only for a
     link that appears in it exactly. Never invent an existing link.
-  - If no short phrase in the node genuinely names what the target page is
-    about, propose nothing for that node.
+  - If the node doesn't genuinely talk about what the target page is about,
+    propose nothing for that node.
 """
 _MINIMAX_SYSTEM_PROMPT = BATCH_SYSTEM_PROMPT + _SCHEMA_INSTRUCTIONS + ANCHOR_STYLE_RULES
 # Bump when the prompt changes so cached proposals from an older prompt are
 # not reused (llm_proposal_cache keys on this, not on the prompt text).
-_PROMPT_VERSION = "anchor-style-v1"
+_PROMPT_VERSION = "anchor-style-v2-rewording"
 
 _MAX_ATTEMPTS = 5
 _BASE_BACKOFF_SECONDS = 3

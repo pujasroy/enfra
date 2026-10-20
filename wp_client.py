@@ -67,7 +67,7 @@ class WordPressClient:
         GET  /wp-json/wp/v2/posts?per_page=...        -> candidate pages
     """
 
-    def __init__(self, base_url: str, auth: Optional[tuple] = None):
+    def __init__(self, base_url: str, auth: Optional[tuple] = None, extra_sitemaps: Optional[List[str]] = None):
         """
         base_url: e.g. "http://127.0.0.1:8000" for the local demo server,
                   or "https://client-site.com" for a real WP install.
@@ -78,6 +78,11 @@ class WordPressClient:
         """
         self.base_url = base_url.rstrip("/")
         self.auth = auth
+        # which REST route each inventory id came from (posts / pages / a custom
+        # type), and the URL of every non-WordPress page from extra_sitemaps
+        self._rest_base_of: Dict[int, str] = {}
+        self._sitemap_url_of: Dict[int, str] = {}
+        self.extra_sitemaps: List[str] = list(extra_sitemaps or [])
         # Cached for the lifetime of this client instance - see
         # list_candidate_pages()'s docstring for why re-fetching (and
         # repaginating) the whole inventory on every single node, which is
@@ -94,17 +99,24 @@ class WordPressClient:
         return r.json()
 
     def fetch_post_html(self, post_id: int) -> str:
-        data = self._get(f"/wp-json/wp/v2/posts/{post_id}", context="edit")
+        data = self._get(f"/wp-json/wp/v2/{self._route(post_id)}/{post_id}", context="edit")
         return data["content"]["raw"]
+
+    def _route(self, post_id: int) -> str:
+        return self._rest_base_of.get(int(post_id), "posts")
 
     def resolve_permalink(self, post_id: int) -> str:
         """The one source of truth for URLs. Never guessed, never typed by an LLM."""
-        data = self._get(f"/wp-json/wp/v2/posts/{post_id}")
+        if int(post_id) in self._sitemap_url_of:          # a non-WordPress page from the sitemap
+            return self._sitemap_url_of[int(post_id)]
+        data = self._get(f"/wp-json/wp/v2/{self._route(post_id)}/{post_id}")
         return data["link"]
 
     def post_is_valid_target(self, post_id: int) -> bool:
+        if int(post_id) in self._sitemap_url_of:
+            return True                                   # listed in the site's sitemap; link_health checks it's alive
         try:
-            data = self._get(f"/wp-json/wp/v2/posts/{post_id}")
+            data = self._get(f"/wp-json/wp/v2/{self._route(post_id)}/{post_id}")
         except requests.HTTPError:
             return False
         return data.get("status") == "publish"
@@ -113,7 +125,7 @@ class WordPressClient:
         # The server snapshots a revision BEFORE overwriting (point 6 -
         # safety net / rollback) - see local_wp_server.py's update_post().
         r = requests.post(
-            f"{self.base_url}/wp-json/wp/v2/posts/{post_id}",
+            f"{self.base_url}/wp-json/wp/v2/{self._route(post_id)}/{post_id}",
             json={"content": new_html},
             auth=self.auth,
             timeout=10,
@@ -220,21 +232,69 @@ class WordPressClient:
     # 4,000-post site moves kilobytes per page of results, not megabytes.
     _INVENTORY_FIELDS = "id,link,title,excerpt,modified,status,yoast_head_json,meta_description"
 
+    # WordPress's own internal types - never pages a reader would land on
+    _NON_CONTENT_TYPES = {"attachment", "nav_menu_item", "wp_block", "wp_template", "wp_template_part",
+                          "wp_navigation", "wp_font_family", "wp_font_face", "wp_global_styles",
+                          "elementor_library", "oembed_cache", "user_request", "custom_css", "revision"}
+
+    def content_types(self) -> List[Dict]:
+        """
+        Every public content type on the site: posts, pages, and any custom
+        types (use cases, solutions, integrations, docs ...), as
+        [{"slug", "rest_base"}]. Falls back to posts only.
+        """
+        try:
+            types = self._get("/wp-json/wp/v2/types")
+        except Exception:
+            return [{"slug": "post", "rest_base": "posts"}]
+        out = []
+        for slug, t in (types or {}).items():
+            if slug in self._NON_CONTENT_TYPES or not isinstance(t, dict):
+                continue
+            if t.get("viewable") is False:
+                continue
+            base = t.get("rest_base") or slug
+            out.append({"slug": slug, "rest_base": base})
+        out.sort(key=lambda t: t["slug"] != "post")         # posts first
+        return out or [{"slug": "post", "rest_base": "posts"}]
+
     def list_inventory(self) -> List[Dict]:
         """
-        Lightweight listing for inventory.py: id, link, title, excerpt,
-        modified date, and the SEO meta description when an SEO plugin
-        exposes one (Yoast's yoast_head_json is on the posts endpoint by
-        default). Never fetches post content. Same pagination and safety
-        cap as list_candidate_pages().
+        Lightweight listing for inventory.py across EVERY public content type
+        (posts, pages, custom types): id, link, title, excerpt, modified date,
+        and the SEO meta description when an SEO plugin exposes one. Never
+        fetches content. Each row is tagged with its type (_wp_type) so
+        page_types.py can tell a use-case page from a blog post.
+
+        Pages outside WordPress (site_settings extra_sitemaps, e.g. a marketing
+        site on another CMS) are added from their sitemap - title + meta only,
+        fetched once per URL.
         """
         if self._inventory_cache is not None:
             return self._inventory_cache
         out: List[Dict] = []
+        for t in self.content_types():
+            for row in self._list_type(t["rest_base"]):
+                row["_wp_type"] = t["slug"]
+                self._rest_base_of[int(row["id"])] = t["rest_base"]
+                out.append(row)
+        if self.extra_sitemaps:
+            import sitemap_source
+            from urllib.parse import urlparse
+            extra = sitemap_source.inventory_rows(self.extra_sitemaps, urlparse(self.base_url).netloc,
+                                                  skip_urls=[r.get("link", "") for r in out])
+            for row in extra:
+                self._sitemap_url_of[int(row["id"])] = row["link"]
+            out.extend(extra)
+        self._inventory_cache = out
+        return out
+
+    def _list_type(self, rest_base: str) -> List[Dict]:
+        out: List[Dict] = []
         page = 1
         while True:
             r = requests.get(
-                f"{self.base_url}/wp-json/wp/v2/posts",
+                f"{self.base_url}/wp-json/wp/v2/{rest_base}",
                 params={"per_page": _CANDIDATE_PAGE_SIZE, "page": page,
                         "_fields": self._INVENTORY_FIELDS},
                 auth=self.auth,
@@ -242,6 +302,8 @@ class WordPressClient:
             )
             if page > 1 and r.status_code == 400:
                 break
+            if r.status_code in (401, 403, 404) and rest_base != "posts":
+                break                                    # a type we can't list - skip it
             r.raise_for_status()
             batch = r.json()
             if not batch:
@@ -252,9 +314,8 @@ class WordPressClient:
                 break
             page += 1
             if page > _MAX_CANDIDATE_PAGES:
-                print(f"  [wp_client] inventory hit the {_MAX_CANDIDATE_PAGES}-page cap - stopping early.")
+                print(f"  [wp_client] {rest_base}: hit the {_MAX_CANDIDATE_PAGES}-page cap - stopping early.")
                 break
-        self._inventory_cache = out
         return out
 
     def live_permalinks(self) -> set:

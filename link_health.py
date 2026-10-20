@@ -149,9 +149,14 @@ def find_broken_links(
             continue
 
         internal = _is_internal(url, site_domain)
-        if internal and not _is_trackable_content_link(url):
+        if not internal:
+            # EXTERNAL LINKS ARE NEVER EDITED. This is an internal-linking
+            # tool: a link to another website is the author's citation, so it
+            # is never checked, replaced or removed here - even if it 404s.
+            continue
+        if not _is_trackable_content_link(url):
             continue  # homepage, archives, feeds
-        if internal and _normalise(url) in live:
+        if _normalise(url) in live:
             continue  # a current post - alive
         if not _http_alive(url):
             broken.append(link)

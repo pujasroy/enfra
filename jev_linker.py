@@ -37,7 +37,11 @@ Settings (env vars):
   JEV_MOCK                  0                   1 = offline word-overlap stand-in (free)
   JEV_PRICE_PER_M_INPUT     0.042               $ per 1M input tokens (output is free)
   JEV_STAGE1_GROUP_SIZE     250                 pages per Stage 1 Choice (max 254)
-  JEV_STAGE1_PER_GROUP      9                   pages kept from each group
+  JEV_STAGE1_PER_GROUP      9                   pages kept from each group (at least
+                                                JEV_STAGE1_TARGET=20 in total)
+  JEV_STAGE1_MIN_PAGES      40                  sites with more pages than this run Stage 1
+  JEV_STAGE3_DIRECT         20                  a shortlist this short skips Stage 2 (one request
+                                                per paragraph instead of two)
   JEV_STAGE1_GROUPS_PER_CALL 4                  Stage 1 groups per request
   JEV_STAGE2_K              10                  finalists per node
   JEV_MAX_TARGETS           3                   pages per node handed to MiniMax
@@ -51,6 +55,7 @@ Settings (env vars):
   FALLBACK_MIN              0.85                Stage 3 relevance a fallback page needs
   FALLBACK_SHARE            0.30                at most this share of the link budget from fallback
   JEV_LINK_HEADINGS         0                   1 = H3-H6 headings may get term links too
+  CROWD...                  see term_linker.py  crowded spots are skipped by term AND fallback links
 
 Term-first linking (term_linker.py) runs FIRST for every paragraph. The
 staged flow below is the FALLBACK for paragraphs no term link covered, and
@@ -72,6 +77,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from inventory import Inventory, Page
 import term_linker
+import page_types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -102,6 +108,15 @@ FALLBACK_MIN = _env_f("FALLBACK_MIN", "0.85")
 FALLBACK_SHARE = _env_f("FALLBACK_SHARE", "0.30")
 LINK_HEADINGS = os.environ.get("JEV_LINK_HEADINGS", "0") == "1"
 DELTA_KEEP = _env_f("JEV_DELTA_KEEP", "0.50")
+# Stage 1 runs for any site above this many pages. Below it, every section's
+# shortlist is simply the whole inventory. (It used to be skipped up to 254
+# pages, so on a 194-page site every paragraph's Stage 2 read all 194 titles:
+# frase's GEO post spent $0.09 on Stage 2 alone.)
+STAGE1_MIN_PAGES = _env_i("JEV_STAGE1_MIN_PAGES", "40")
+# a section shortlist aims for about this many pages in total, split over the groups
+STAGE1_TARGET = _env_i("JEV_STAGE1_TARGET", "20")
+# shortlists this short skip Stage 2 and go straight to Stage 3
+STAGE3_DIRECT = _env_i("JEV_STAGE3_DIRECT", "20")
 META_STAGE1 = os.environ.get("JEV_META_IN_STAGE1", "0") == "1"
 META_STAGE2 = os.environ.get("JEV_META_IN_STAGE2", "0") == "1"
 NOULS_PER_CALL = 64
@@ -160,6 +175,8 @@ class JevStats:
     terms_judged: int = 0
     fallback_links: int = 0
     link_budget: int = 0
+    crowd_moved: int = 0                # links moved off a crowded spot to a later mention
+    crowd_dropped: int = 0              # pages left out because every mention sat in a crowded spot
     cached_answers: int = 0
     sections_full: int = 0
     sections_reused: int = 0
@@ -195,6 +212,9 @@ class JevStats:
                    f"${self.cost:.4f}   ({self.cached_answers} answers from cache, free)")
         out.append(f"links: {self.term_links} term links ({self.terms_judged} terms judged) + "
                    f"{self.fallback_links} fallback picks, budget {self.link_budget}")
+        if self.crowd_moved or self.crowd_dropped:
+            out.append(f"crowding: {self.crowd_moved} links moved to a less busy mention, "
+                       f"{self.crowd_dropped} pages skipped (every mention was in a crowded spot)")
         out.append(f"sections: {self.sections_full} scored fresh, {self.sections_reused} reused "
                    f"(delta: {self.delta_pages_checked} pages re-checked, {self.delta_pages_added} added)")
         out.append(f"nodes: {self.nodes_considered} considered -> {self.nodes_linked} with a pick "
@@ -257,7 +277,7 @@ class JevClient:
         return answers
 
     def _real(self, state: Dict, spec: Dict[str, Dict]):
-        from typesafe_sdk import Choice, Noul, NoulCriteria, TypeSafeClient
+        from typesafe_sdk import Choice, Noul, NoulCriteria, Score, TypeSafeClient
         sdk = getattr(self._local, "sdk", None)
         if sdk is None:
             if not os.environ.get("TYPESAFE_API_KEY"):
@@ -269,6 +289,8 @@ class JevClient:
         for qid, q in spec.items():
             if q["type"] == "choice":
                 qs[qid] = Choice(instructions=q["instructions"], criteria=q["criteria"])
+            elif q["type"] == "score":   # ordered rubric, criteria = list of levels from 0
+                qs[qid] = Score(instructions=q["instructions"], criteria=q["criteria"])
             elif q.get("criteria"):
                 qs[qid] = Noul(instructions=q["instructions"],
                                criteria=NoulCriteria(true=q["criteria"]["true"], false=q["criteria"]["false"]))
@@ -279,6 +301,9 @@ class JevClient:
         for qid, a in dict(resp.answers).items():
             if getattr(a, "noul", None) is not None:
                 out[qid] = {"noul": float(a.noul)}
+            elif getattr(a, "score", None) is not None:
+                out[qid] = {"score": float(a.score), "confidence": float(a.confidence),
+                            "probabilities": {k: float(v) for k, v in dict(a.probabilities).items()}}
             else:
                 out[qid] = {"choice": a.choice, "confidence": float(a.confidence),
                             "probabilities": {k: float(v) for k, v in dict(a.probabilities).items()}}
@@ -298,6 +323,12 @@ def _mock_answer(state: Dict, spec: Dict) -> Dict:
     ctx = _words(" ".join(str(v) for v in state.values()))
     out = {}
     for qid, q in spec.items():
+        if q["type"] == "score":
+            t = _words(json.dumps(q["instructions"]))
+            top = len(q["criteria"]) - 1
+            out[qid] = {"score": round(top * min(1.0, len(ctx & t) / max(1, len(t))), 2), "confidence": 0.5,
+                        "probabilities": {}}
+            continue
         if q["type"] == "noul":
             t = _words(q["instructions"]["candidate_page"]["title"])
             out[qid] = {"noul": round(min(0.98, 0.05 + len(ctx & t) / max(1, len(t))), 2)}
@@ -362,10 +393,15 @@ def _context(node, section_nodes) -> str:
     return " ".join(n.text for n in section_nodes[max(0, i - 2): i + 3])[:1500]
 
 
+def _kind(page: Page) -> str:
+    """'integration page', 'solution page', ... - empty for blog posts (their requests stay as before)."""
+    return page_types.label(getattr(page, "page_type", "blog"))
+
+
 def _label(page: Page, with_meta: bool) -> str:
-    if with_meta and page.meta:
-        return f"{page.title} — {page.meta[:300]}"
-    return page.title
+    kind = _kind(page)
+    text = f"{page.title} — {page.meta[:300]}" if with_meta and page.meta else page.title
+    return f"[{kind}] {text}" if kind else text
 
 
 def _ranked(probs: Dict[str, float], k: int) -> List[int]:
@@ -398,10 +434,13 @@ def _stage1_full(jev: JevClient, state: Dict, page_ids: List[int], inv: Inventor
                 return {**run(gidx[:h]), **run(gidx[h:])}
             raise
 
+    # keep PER_GROUP per group, but at least STAGE1_TARGET overall: a one-group
+    # site keeps its top 20, a three-group site 9 per group (27)
+    per_group = max(PER_GROUP, -(-STAGE1_TARGET // max(1, len(groups))))
     idx = list(range(len(groups)))
     for s in range(0, len(idx), GROUPS_PER_CALL):
         for ans in run(idx[s:s + GROUPS_PER_CALL]).values():
-            shortlist.extend(_ranked(ans["probabilities"], PER_GROUP))
+            shortlist.extend(_ranked(ans["probabilities"], per_group))
     return shortlist
 
 
@@ -413,17 +452,72 @@ def _stage1_delta(jev: JevClient, state: Dict, page_ids: List[int], inv: Invento
         spec = {}
         for pid in chunk:
             p = inv.get(pid)
-            cp = {"title": p.title, **({"summary": p.meta} if p.meta else {})}
+            cp = {"title": p.title, **({"summary": p.meta} if p.meta else {}),
+                  **({"page_type": _kind(p)} if _kind(p) else {})}
             spec[f"d{pid}"] = {"type": "noul", "instructions": {"candidate_page": cp, "question": Q_DELTA}}
         ans = jev.ask("delta", state, spec)
         keep.extend(pid for pid in chunk if ans[f"d{pid}"]["noul"] >= DELTA_KEEP)
     return keep
 
 
+def self_ids(inv: Inventory, post_id: int) -> Set[int]:
+    """
+    The post itself, plus any other inventory entry that IS the post under
+    another URL - an old slug that redirects here shows up in sitemaps with
+    the same title. Linking any of these would be a self-link.
+    """
+    me = inv.get(post_id)
+    out = {post_id}
+    if me is None:
+        return out
+    key = re.sub(r"\W+", " ", (me.title or "").lower()).strip()
+    url = (me.url or "").split("#")[0].rstrip("/")
+    for pid, p in inv.pages.items():
+        if (key and re.sub(r"\W+", " ", (p.title or "").lower()).strip() == key) or \
+                (url and (p.url or "").split("#")[0].rstrip("/") == url):
+            out.add(pid)
+    return out
+
+
+def duplicate_ids(inv: Inventory, exclude: Set[int] = frozenset(),
+                  site_anchors: Optional[Dict] = None) -> Set[int]:
+    """
+    Ids of pages that repeat another page's title - all but one per title.
+    The one kept is the URL the site itself links to most (site_anchors), else
+    the one whose slug matches the title best, else the newest, else the shortest.
+    """
+    linked: Dict[str, int] = {}
+    for targets in (site_anchors or {}).values():
+        for url, n in targets.items():
+            k = url.split("#")[0].rstrip("/")
+            linked[k] = linked.get(k, 0) + n
+
+    def slug_fit(p: Page) -> float:
+        title = set(re.findall(r"[a-z0-9]+", (p.title or "").lower()))
+        slug = set(re.findall(r"[a-z0-9]+", (p.url or "").rstrip("/").rsplit("/", 1)[-1].lower()))
+        return len(title & slug) / max(1, len(slug))
+    groups: Dict[str, List[Page]] = {}
+    for pid, p in inv.pages.items():
+        if pid in exclude:
+            continue
+        key = re.sub(r"\W+", " ", (p.title or "").lower()).strip()
+        if key:
+            groups.setdefault(key, []).append(p)
+    out: Set[int] = set()
+    for pages in groups.values():
+        if len(pages) > 1:
+            keep = max(pages, key=lambda p: (linked.get((p.url or "").rstrip("/"), 0), round(slug_fit(p), 2),
+                                             p.modified or "", -len(p.url or ""), -p.id))
+            out |= {p.id for p in pages if p.id != keep.id}
+    return out
+
+
 def section_shortlist(jev: JevClient, inv: Inventory, site_key: str, post_id: int,
-                      post_title: str, section: Dict, cache: Dict) -> Tuple[List[int], str]:
-    candidates = inv.ids(exclude=post_id)
-    if len(candidates) <= MAX_OPTIONS:  # small site: everything fits one Choice
+                      post_title: str, section: Dict, cache: Dict,
+                      blocked: Optional[Set[int]] = None) -> Tuple[List[int], str]:
+    me = self_ids(inv, post_id) | set(blocked or ())
+    candidates = [pid for pid in inv.ids() if pid not in me]
+    if len(candidates) <= STAGE1_MIN_PAGES:  # tiny site: the whole inventory is the shortlist
         return candidates, "small site, whole inventory"
 
     text = _section_text(section)
@@ -442,9 +536,9 @@ def section_shortlist(jev: JevClient, inv: Inventory, site_key: str, post_id: in
         how = "reused"
         since = hit["version"]
         gone = set(inv.removed_since(since))
-        delta = [pid for pid in inv.changed_since(since) if pid != post_id]
+        delta = [pid for pid in inv.changed_since(since) if pid not in me]
         shortlist = [pid for pid in hit["shortlist"]
-                     if pid not in gone and inv.get(pid) is not None and pid not in delta]
+                     if pid not in gone and pid not in me and inv.get(pid) is not None and pid not in delta]
         if delta:
             jev.count("delta_pages_checked", len(delta))
             added = _stage1_delta(jev, state, delta, inv)
@@ -486,6 +580,8 @@ def _stage3(jev: JevClient, state: Dict, finalists: List[int], inv: Inventory, n
         cp = {"title": p.title, "url_path": re.sub(r"^https?://[^/]+", "", p.url)}
         if p.meta:
             cp["summary"] = p.meta
+        if _kind(p):
+            cp["page_type"] = _kind(p)
         spec[f"rel_{pid}"] = {"type": "noul", "instructions": {"candidate_page": cp, "question": Q_REL},
                               "criteria": {"true": REL_TRUE, "false": REL_FALSE}}
     crit = {f"p{pid}": _label(inv.get(pid), True) for pid in finalists}
@@ -589,7 +685,7 @@ def assign_targets(decisions: Dict[str, NodeDecision], inv: Inventory,
 # ==========================================================================
 def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
                    force_node_ids: Iterable[str] = (), jev: Optional[JevClient] = None,
-                   site_anchors: Optional[Dict] = None,
+                   site_anchors: Optional[Dict] = None, settings=None,
                    ) -> Tuple[Dict[str, NodeDecision], JevStats]:
     """
     Returns {node_id: NodeDecision} and the run's Jev usage.
@@ -611,6 +707,20 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
     self_page = inv.get(post_id)
     post_title = self_page.title if self_page else ""
 
+    # pages that may never be targets: the post itself (any URL of it), and
+    # page types / URLs the client switched off (site_settings.py)
+    import site_settings as _ss
+    settings = settings or _ss.SiteSettings()
+    blocked = self_ids(inv, post_id) | {pid for pid, p in inv.pages.items() if not settings.allowed(p)}
+    # pages sharing a title are one page under several URLs (an old slug that
+    # redirects): keep one - the most recently modified, else the shortest URL
+    blocked |= duplicate_ids(inv, exclude=blocked, site_anchors=site_anchors)
+    # a post only links into its own language version of the site ("/de/", "/pt-br/" ...)
+    if self_page is not None:
+        lang = page_types.locale(self_page.url)
+        blocked |= {pid for pid, p in inv.pages.items() if page_types.locale(p.url) != lang}
+    com_max = settings.commercial_max
+
     sections = build_sections(parsed.nodes)
     sec_of = {n.node_id: si for si, sec in enumerate(sections) for n in sec["nodes"]}
     order = {n.node_id: i for i, n in enumerate(parsed.nodes)}
@@ -630,7 +740,7 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
     try:
         with ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:
             # ---------------- 1. term-first
-            index = term_linker.TermIndex(inv, exclude_ids=[post_id], site_anchors=site_anchors)
+            index = term_linker.TermIndex(inv, exclude_ids=sorted(blocked), site_anchors=site_anchors)
             say(f"term index: {len(index.terms):,} terms from {len(inv.pages):,} pages; "
                 f"{len(linkable)} paragraphs, budget {budget} links, {CONCURRENCY} calls at a time")
 
@@ -651,7 +761,24 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
                 return found
 
             found = [t for ts in pool.map(do_terms, linkable) for t in ts]
-            chosen = term_linker.select_links(found, order, budget, links_per_page=LINKS_PER_PAGE)
+            crowd = term_linker.Crowding(parsed.nodes)
+            opening, intro = term_linker.post_layout([n for n in parsed.nodes if is_linkable(n, LINK_HEADINGS)
+                                                      or n.tag_name in HEADING_TAGS])
+            chosen = term_linker.select_links(found, order, budget, links_per_page=LINKS_PER_PAGE,
+                                              crowd=crowd, commercial_max=com_max, opening=opening, intro=intro)
+            placed = {t.page.id for t in chosen}
+            bumped = {pid for _, pid in crowd.skipped}
+            stats.crowd_moved = len(bumped & placed)
+            stats.crowd_dropped = len(bumped - placed)
+            # editor-style anchors: "RPA" -> "RPA tools" when the next word is the head noun
+            text_of = {n.node_id: n.text for n in parsed.nodes}
+            for t in chosen:
+                longer = term_linker.extend_to_head_noun(text_of[t.node_id], t.start, t.anchor)
+                end = t.start + len(longer)
+                clash = any(o is not t and o.node_id == t.node_id and o.start < end and o.start >= t.start
+                            for o in chosen)
+                if longer != t.anchor and not clash:
+                    t.anchor = longer
             used: Dict[int, int] = {}
             for t in chosen:
                 used[t.page.id] = used.get(t.page.id, 0) + 1
@@ -677,7 +804,8 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
                 say(f"fallback: {len(fb_nodes)} paragraphs, {len(need)} sections")
 
                 def do_section(si):
-                    sl, how = section_shortlist(jev, inv, site_key, post_id, post_title, sections[si], cache)
+                    sl, how = section_shortlist(jev, inv, site_key, post_id, post_title, sections[si], cache,
+                                                blocked=blocked)
                     say(f"stage 1  {sections[si]['heading'][:45]!r} -> {len(sl)} pages ({how})")
                     return si, sl
 
@@ -688,7 +816,11 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
                     sec = sections[sec_of[n.node_id]]
                     state = {"article_title": post_title, "paragraph": n.text,
                              "surrounding_text": _context(n, sec["nodes"])}
-                    d = _stage3(jev, state, _stage2(jev, state, shortlists[sec_of[n.node_id]], inv), inv, n.node_id)
+                    sl = shortlists[sec_of[n.node_id]]
+                    # a short shortlist goes straight to Stage 3 - one Jev request per
+                    # paragraph instead of two (every request carries a fixed overhead)
+                    finalists = sl if len(sl) <= STAGE3_DIRECT else _stage2(jev, state, sl, inv)
+                    d = _stage3(jev, state, finalists, inv, n.node_id)
                     d.section = sec_of[n.node_id]
                     return n.node_id, d
 
@@ -702,7 +834,25 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
                                  and not d.requires_review
                                  and d.relevance.get(d.target.id, 0) >= FALLBACK_MIN),
                                 key=lambda d: -d.relevance[d.target.id])
-                keep_ids += [d.node_id for d in strong[:max(0, min(room, fb_cap))]]
+                # crowded spot -> skip it and take the next strong paragraph instead
+                take = max(0, min(room, fb_cap))
+                n_com = sum(1 for t in chosen if t.page.page_type in page_types.COMMERCIAL)
+                for d in strong:
+                    if take <= 0:
+                        break
+                    if not crowd.fits(d.node_id):
+                        stats.crowd_dropped += 1
+                        continue
+                    if com_max is not None:            # only when a client set a cap (none by default)
+                        if d.target.page_type in page_types.COMMERCIAL:
+                            if n_com >= com_max:
+                                continue
+                            n_com += 1
+                        d.targets = [d.target] + [p for p in d.targets[1:]
+                                                  if p.page_type not in page_types.COMMERCIAL or n_com < com_max]
+                    crowd.add(d.node_id)
+                    keep_ids.append(d.node_id)
+                    take -= 1
                 for nid in keep_ids:
                     d = fb[nid]
                     if nid in decisions:          # dead-link paragraph that also got term links

@@ -77,12 +77,15 @@ def _edit_row(e, kind: str) -> str:
         if getattr(e, "requires_review", False)
         else ""
     )
-    was = (
-        f'<div class="was">was: <code>{escape(e.match_anchor_text or "")}</code> '
-        f'&rarr; <code>{escape(e.match_href or "")}</code></div>'
-        if e.match_anchor_text
-        else ""
-    )
+    if e.operation.value == "GENERATED_INJECTION" and e.match_anchor_text:
+        # the LLM reworded a short phrase of the editor's text into the anchor
+        was = (f'<div class="was">reworded: <code>{escape(e.match_anchor_text)}</code> '
+               f'&rarr; <code>{escape(e.new_anchor_text or "")}</code> (plain text before, link now)</div>')
+    elif e.match_anchor_text:
+        was = (f'<div class="was">was: <code>{escape(e.match_anchor_text or "")}</code> '
+               f'&rarr; <code>{escape(e.match_href or "")}</code></div>')
+    else:
+        was = ""
     return f"""
     <div class="edit-row edit-{kind}">
       <div class="edit-head">
@@ -107,6 +110,34 @@ def _rejected_row(proposal, reason: str) -> str:
       <div class="reason">rejected: {escape(reason)}</div>
     </div>
     """
+
+
+# Default article typography inside each frame. Comes BEFORE the post's own
+# <style> blocks, so the site's CSS wins wherever it says something.
+_ARTICLE_BASE_CSS = """
+  html, body { margin: 0; background: #ffffff; }
+  body { color: #1a1a1a; padding: 32px 36px; font-size: 17px; line-height: 1.7;
+         font-family: Georgia, "Times New Roman", serif; }
+  h1, h2, h3, h4 { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+                   color: #0f172a; line-height: 1.3; margin: 1.4em 0 .5em; }
+  h1 { font-size: 30px; margin-top: 0; } h2 { font-size: 24px; } h3 { font-size: 19px; }
+  p { margin: 0 0 1.1em; } ul, ol { margin: 0 0 1.1em; padding-left: 1.4em; } li { margin-bottom: .4em; }
+  blockquote { border-left: 3px solid #cbd5e1; margin: 1.2em 0; padding: .2em 1em; color: #475569; }
+  code { background: #f1f5f9; padding: 1px 5px; border-radius: 4px; }
+  a { color: #2563eb; }
+  img { max-width: 100%; height: auto; }
+  table { border-collapse: collapse; width: 100%; margin: 1.2em 0; font-size: 15px; }
+  th, td { border: 1px solid #e2e8f0; padding: 8px 10px; text-align: left; }
+"""
+
+
+def _post_frame(body_html: str, label: str) -> str:
+    """The post, in an isolated frame (no scripts; links open in a new tab)."""
+    doc = ("<!doctype html><html><head><meta charset='utf-8'><base target='_blank'>"
+           f"<style>{_ARTICLE_BASE_CSS}</style></head><body>{body_html}</body></html>")
+    return (f'<iframe class="post-frame" title="{escape(label)}" '
+            f'sandbox="allow-popups allow-popups-to-escape-sandbox" '
+            f'srcdoc="{escape(doc, quote=True)}"></iframe>')
 
 
 def render_html_report(result: RefreshResult, post_title: str, mode_label: str, output_path: str) -> None:
@@ -205,29 +236,11 @@ def render_html_report(result: RefreshResult, post_title: str, mode_label: str, 
      chrome around it. That's the point of this view: someone should be
      able to look at either column and see "this is the post", not "this
      is a debug panel". */
-  .panel-body {{
-    background: #ffffff; color: #1a1a1a; padding: 32px 36px; max-height: 80vh;
-    overflow-y: auto; font-size: 17px; line-height: 1.7;
-    font-family: Georgia, "Times New Roman", serif;
-  }}
-  .panel-body h1, .panel-body h2, .panel-body h3, .panel-body h4 {{
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
-    color: #0f172a; line-height: 1.3; margin: 1.4em 0 .5em;
-  }}
-  .panel-body h1 {{ font-size: 30px; margin-top: 0; }}
-  .panel-body h2 {{ font-size: 24px; }}
-  .panel-body h3 {{ font-size: 19px; }}
-  .panel-body p {{ margin: 0 0 1.1em; }}
-  .panel-body ul, .panel-body ol {{ margin: 0 0 1.1em; padding-left: 1.4em; }}
-  .panel-body li {{ margin-bottom: .4em; }}
-  .panel-body blockquote {{
-    border-left: 3px solid #cbd5e1; margin: 1.2em 0; padding: .2em 1em; color: #475569;
-  }}
-  .panel-body code {{ background: #f1f5f9; padding: 1px 5px; border-radius: 4px; }}
-  .panel-body a {{ color: #2563eb; text-decoration: underline; }}
-  .panel-body img {{ max-width: 100%; height: auto; border-radius: 6px; margin: .6em 0; }}
-  .panel-body table {{ border-collapse: collapse; width: 100%; margin: 1.2em 0; font-size: 15px; }}
-  .panel-body th, .panel-body td {{ border: 1px solid #e2e8f0; padding: 8px 10px; text-align: left; }}
+  /* Each column renders the post in its own sandboxed frame: the post's own
+     CSS (CTA boxes, callouts, fonts) styles the post exactly as on the site,
+     and can't leak into this report's layout - or the other column. */
+  .panel-body {{ background: #ffffff; padding: 0; }}
+  .post-frame {{ display: block; width: 100%; height: 80vh; border: 0; background: #ffffff; }}
   .legend {{ font-size: 12px; color: var(--muted); margin-bottom: 20px; }}
   .legend span {{ display: inline-block; padding: 1px 6px; border-radius: 3px; margin-right: 6px; }}
   section {{ margin-bottom: 24px; }}
@@ -269,11 +282,11 @@ def render_html_report(result: RefreshResult, post_title: str, mode_label: str, 
   <div class="columns">
     <div class="panel">
       <div class="panel-header">Before</div>
-      <div class="panel-body">{before_html}</div>
+      <div class="panel-body">{_post_frame(before_html, "Before")}</div>
     </div>
     <div class="panel">
       <div class="panel-header">After</div>
-      <div class="panel-body">{after_html}</div>
+      <div class="panel-body">{_post_frame(after_html, "After")}</div>
     </div>
   </div>
 

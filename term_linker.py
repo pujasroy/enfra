@@ -19,18 +19,44 @@ asking "which page fits this paragraph?" and then hunting for anchor text:
   4. SELECT (code): best-scoring term->page pairs across the post, each page
      once, first mention preferred, at most N per paragraph, within a link
      budget derived from the post's length.
+  5. SPREAD (code): if a link's spot is already crowded - counting the
+     links already in the post too - it moves to the page's next mention, or
+     gives way to the next-best link elsewhere (class Crowding).
 
 The result is deterministic INJECTION edits - no LLM writes the anchor.
 
 Settings (env vars):
-  TERM_KEEP             0.70   Noul score needed to link a term
-  TERM_MAX_CANDIDATES   8      pages judged per term
+  TERM_KEEP             0.55   Noul score needed to link a term (0.70 -> 0.60 -> 0.55 after sweeping
+                               7 posts: +2 pts recall, same precision; the 5 extra links were 3 editor
+                               links, 1 reasonable, 1 unsure)
+  TERM_MAX_CANDIDATES   12     pages judged per term
   TERM_MAX_SPANS        8      terms judged per paragraph
   TERM_MAX_DF_SINGLE    12     a one-word term shared by more pages than this is too vague
   TERM_MAX_DF_MULTI     40     same, for multi-word terms
   LINK_DENSITY          1.0    link budget: links per 100 words of the post
   MAX_LINKS_PER_NODE    2      links per paragraph
-  FIRST_MENTION_SLACK   0.10   a later mention only wins if it scores this much higher
+  FIRST_MENTION_SLACK   0.20   a later mention only wins if it scores this much higher
+  TERM_SKIP_OPENING     1      never link in the post's opening paragraph if the page has another mention
+  TERM_INTRO_LINK       1      if no link landed in the intro (before the first H2), move the best intro
+                               mention there (never the opening paragraph)
+                               Replayed on 6 posts: placement 40% -> 42%, Enfra 2 -> 4 of 11 exact, every
+                               post gets an intro link, no opening-paragraph links, recall unchanged.
+  TERM_VARIANTS         1      also match reordered / inflected multi-word terms
+                               ("automated workflows" ~ "workflow automation")
+  ANCHOR_HEAD_NOUNS     1      extend an anchor to its head noun ("RPA" -> "RPA tools")
+  TERM_ONE_WORD_KEEP    0.63   fit an ordinary one-word anchor needs (acronyms/names: TERM_KEEP);
+                               anchors never contain a comma or end on a small word ("across")
+  TERM_QUESTION         destination  what a term links to: its explainer OR the site's own page for
+                               it (feature / integration / how-to); "explainer" = explainers only
+  CROWD                 1      0 = no crowding rule
+  CROWD_SPAN / CROWD_MAX 100 / 6  at most 6 links (old + new) in any ~100-word stretch - only
+                               real pile-ups move on to a calmer mention
+  CROWD_WORDS_PER_LINK  0      >0 adds a per-paragraph limit (1 link per N words); off: on Zapier +
+                               frase + Backlinko it cost recall and bought no precision once the
+                               anchor rules were in (MAX_LINKS_PER_NODE=2 still applies)
+  CROWD_SHORT_ITEM      12     list items this short ("Related reading", tool lists) only
+                               get their own 1-link limit, not the stretch limit
+  Calmer page: CROWD_SPAN=150 CROWD_MAX=4 CROWD_WORDS_PER_LINK=20 (~9 pts less recall).
 """
 from __future__ import annotations
 
@@ -42,6 +68,7 @@ from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from inventory import Inventory, Page
+import page_types
 
 
 def _f(name, d):
@@ -52,15 +79,40 @@ def _i(name, d):
     return int(os.environ.get(name, d))
 
 
-TERM_KEEP = _f("TERM_KEEP", "0.70")
-MAX_CANDIDATES = _i("TERM_MAX_CANDIDATES", "8")
+TERM_KEEP = _f("TERM_KEEP", "0.55")
+MAX_CANDIDATES = _i("TERM_MAX_CANDIDATES", "12")
 MAX_SPANS = _i("TERM_MAX_SPANS", "8")
 MAX_DF_SINGLE = _i("TERM_MAX_DF_SINGLE", "12")
 MAX_DF_MULTI = _i("TERM_MAX_DF_MULTI", "40")
 LINK_DENSITY = _f("LINK_DENSITY", "1.0")
 MAX_LINKS_PER_NODE = _i("MAX_LINKS_PER_NODE", "2")
-FIRST_MENTION_SLACK = _f("FIRST_MENTION_SLACK", "0.10")
+FIRST_MENTION_SLACK = _f("FIRST_MENTION_SLACK", "0.20")
+# Placement learned from editors (frase, Zapier, Backlinko, Enfra): they almost
+# never link in a post's opening paragraph (3 of 147 links), they link an EARLY
+# mention rather than the best-scoring one, and most posts get a link in the
+# intro (before the first H2) - usually the paragraph that defines the topic.
+SKIP_OPENING = os.environ.get("TERM_SKIP_OPENING", "1") == "1"
+INTRO_LINK = os.environ.get("TERM_INTRO_LINK", "1") == "1"
 MAX_TERM_WORDS = 4
+VARIANTS = os.environ.get("TERM_VARIANTS", "1") == "1"
+HEAD_NOUNS_ON = os.environ.get("ANCHOR_HEAD_NOUNS", "1") == "1"
+# crowding: don't stack links where the reader already sees several - move
+# the link to the page's next mention (or the next-best pick) instead.
+CROWD = os.environ.get("CROWD", "1") == "1"
+WORDS_PER_LINK = _i("CROWD_WORDS_PER_LINK", "0")   # >0: a paragraph holds 1 link per this many words
+#                                                   (0 = off; MAX_LINKS_PER_NODE still caps a paragraph)
+CROWD_SPAN = _i("CROWD_SPAN", "100")               # neighbourhood = any stretch of about this many words
+SHORT_ITEM = _i("CROWD_SHORT_ITEM", "12")
+# anchor quality (from labelling 62 extra links on Zapier + frase.io)
+ONE_WORD_KEEP = _f("TERM_ONE_WORD_KEEP", "0.63")  # an ordinary one-word anchor needs this fit
+#                                                  (acronyms / names like CRM, OAuth, GEO: TERM_KEEP)         # list items this short are a resource list, not prose
+CROWD_MAX = _i("CROWD_MAX", "6")                   # most links (old + new) in one neighbourhood
+# a term followed by one of these reads as one noun phrase to an editor:
+# "RPA tools", "MCP servers", "AI chatbot platform"
+HEAD_NOUNS = set("""tool tools platform platforms software app apps server servers model models system systems
+solution solutions service services strategy strategies process processes workflow workflows framework
+frameworks template templates agent agents chatbot chatbots integration integrations engine engines
+api apis dashboard dashboards report reports""".split())
 
 STOP = set("""a an the of to for and or in on with at by from into about as is are be your you our
 we it its this that these those how what why when where which who vs versus do does can will
@@ -95,6 +147,24 @@ def norm_tokens(words: Iterable[str]) -> Tuple[str, ...]:
             w = w[:-1]
         out.append(_singular(w.lower()))
     return tuple(out)
+
+
+_SUFFIXES = ("ization", "isation", "ations", "ation", "ating", "ated", "ates", "ings", "ing", "ers", "er",
+             "ies", "ed", "es", "s")
+
+
+def _stem(w: str) -> str:
+    """Crude stem so 'automated' / 'automation' / 'automating' meet at 'automat'."""
+    w = w.lower()
+    for suf in _SUFFIXES:
+        if len(w) - len(suf) >= 4 and w.endswith(suf):
+            return w[: -len(suf)]
+    return w
+
+
+def bag_key(tokens: Iterable[str]) -> Tuple[str, ...]:
+    """Order-free, inflection-free key for a multi-word term."""
+    return ("~",) + tuple(sorted(_stem(t) for t in tokens))
 
 
 def _title_head(title: str) -> List[str]:
@@ -199,6 +269,23 @@ class TermIndex:
             self.weight[key] = ranked[0][1]
         self.max_len = max((len(k) for k in self.terms), default=0)
 
+        # variants: same words in another order / form ("automated workflows" for
+        # "workflow automation"). Only multi-word terms - single words are too loose.
+        self.bags: Dict[Tuple[str, ...], List[int]] = {}
+        if VARIANTS:
+            pool: Dict[Tuple[str, ...], Dict[int, float]] = defaultdict(dict)
+            for key, pids in self.terms.items():
+                if len(key) < 2:
+                    continue
+                bk = bag_key(key)
+                for rank, pid in enumerate(pids):
+                    w = self.weight.get(key, 0.5) * 0.9 - rank * 0.001
+                    pool[bk][pid] = max(pool[bk].get(pid, 0.0), w)
+            for bk, pages in pool.items():
+                ranked = sorted(pages.items(), key=lambda kv: -kv[1])
+                self.bags[bk] = [pid for pid, _ in ranked[:MAX_CANDIDATES]]
+                self.weight[bk] = ranked[0][1]
+
     def find_spans(self, node, skip_keys: Set[Tuple[str, ...]] = frozenset()) -> List[Span]:
         """Verbatim term occurrences in a paragraph, longest match first, non-overlapping."""
         text = node.text
@@ -211,8 +298,14 @@ class TermIndex:
             for i in range(len(toks) - n + 1):
                 window = toks[i:i + n]
                 key = norm_tokens(w for w, _, _ in window)
-                if key not in self.terms or key in skip_keys:
+                if key in skip_keys:
                     continue
+                if key not in self.terms:
+                    if n < 2 or not self.bags:
+                        continue
+                    key = bag_key(key)          # same words, another order / form
+                    if key not in self.bags or key in skip_keys:
+                        continue
                 s, e = window[0][1], window[-1][2]
                 if any(not (e <= a or s >= b) for a, b in taken + linked):
                     continue
@@ -228,11 +321,14 @@ class TermIndex:
                     if any(not (e <= a or s >= b) for a, b in taken + linked):
                         continue
                 taken.append((s, e))
-                cands = list(self.terms[key])
-                for g in _ngrams(list(key)):  # pages for terms inside this one ("MCP" in "MCP servers")
-                    sub = tuple(g)
-                    if sub != key and sub in self.terms:
-                        cands.extend(pid for pid in self.terms[sub] if pid not in cands)
+                if key[0] == "~":
+                    cands = list(self.bags[key])
+                else:
+                    cands = list(self.terms[key])
+                    for g in _ngrams(list(key)):  # pages for terms inside this one ("MCP" in "MCP servers")
+                        sub = tuple(g)
+                        if sub != key and sub in self.terms:
+                            cands.extend(pid for pid in self.terms[sub] if pid not in cands)
                 spans.append(Span(node.node_id, s, e, phrase, key, cands[:MAX_CANDIDATES]))
         # judge the most promising terms first: an explainer page's exact term
         # beats a fragment of some longer title
@@ -243,13 +339,33 @@ class TermIndex:
 # ==========================================================================
 # Jev judging
 # ==========================================================================
-Q_TERM_PICK = ('In this paragraph, the phrase "{term}" could be linked to a page that explains it. '
-               'Which ONE page is the main explainer of "{term}" as it is used here? '
-               "Choose none if no page is really about it.")
-Q_TERM_FIT = ('Would a reader who clicks the phrase "{term}" in this paragraph expect to land on '
-              "`candidate_page`, because that page is mainly about what the phrase means here?")
-TERM_TRUE = "The page is mainly about this term, in the sense the paragraph uses it"
-TERM_FALSE = "The page is about something else, or only mentions the term in passing"
+# What a term should link to. "destination" (default): the page a reader
+# clicking the phrase would want - its explainer OR the site's own page for
+# exactly that thing (a feature, integration, tool, how-to). Sites like Enfra
+# link product names ("Zoho Projects") to their integration page, which the
+# old explainer-only question rejected. "explainer": the old question.
+TERM_QUESTION = os.environ.get("TERM_QUESTION", "destination")
+if TERM_QUESTION == "explainer":
+    Q_TERM_PICK = ('In this paragraph, the phrase "{term}" could be linked to a page that explains it. '
+                   'Which ONE page is the main explainer of "{term}" as it is used here? '
+                   "Choose none if no page is really about it.")
+    Q_TERM_FIT = ('Would a reader who clicks the phrase "{term}" in this paragraph expect to land on '
+                  "`candidate_page`, because that page is mainly about what the phrase means here?")
+    TERM_TRUE = "The page is mainly about this term, in the sense the paragraph uses it"
+    TERM_FALSE = "The page is about something else, or only mentions the term in passing"
+else:
+    Q_TERM_PICK = ('In this paragraph, the phrase "{term}" could be linked to another page on this site. '
+                   'Which ONE page would a reader clicking "{term}" here most want to land on: the page '
+                   "that explains it, or the site's own page for exactly this thing (its feature, "
+                   "integration, tool or guide to doing it)? Choose none if no page is really about it.")
+    Q_TERM_FIT = ('Would a reader who clicks the phrase "{term}" in this paragraph expect and want to land '
+                  "on `candidate_page`? Yes if the page explains what the phrase means here, or is the "
+                  "site's own page for exactly this thing (for example its feature, integration or how-to "
+                  "for it). No if the page is about something broader, narrower or different, or only "
+                  "mentions the phrase.")
+    TERM_TRUE = ("The page is the natural destination for this phrase here: it explains it, or it is the "
+                 "site's own page for exactly this thing")
+    TERM_FALSE = "The page is about something broader, narrower or different, or only mentions the phrase"
 
 
 @dataclass
@@ -272,8 +388,10 @@ def judge_paragraph(jev, state: Dict, spans: List[Span], inv: Inventory,
         crit = {}
         for pid in sp.candidates:
             p = inv.get(pid)
-            crit[f"p{pid}"] = f"{p.title} — {p.meta[:200]}" if p.meta else p.title
-            cp = {"title": p.title, **({"summary": p.meta[:300]} if p.meta else {})}
+            kind = page_types.label(getattr(p, "page_type", "blog"))
+            crit[f"p{pid}"] = (f"[{kind}] " if kind else "") + (f"{p.title} — {p.meta[:200]}" if p.meta else p.title)
+            cp = {"title": p.title, **({"summary": p.meta[:300]} if p.meta else {}),
+                  **({"page_type": kind} if kind else {})}
             spec[f"t{si}_{pid}"] = {"type": "noul",
                                     "instructions": {"candidate_page": cp, "question": Q_TERM_FIT.format(term=sp.text)},
                                     "criteria": {"true": TERM_TRUE, "false": TERM_FALSE}}
@@ -314,18 +432,178 @@ def judge_paragraph(jev, state: Dict, spans: List[Span], inv: Inventory,
 # ==========================================================================
 # Post-level selection
 # ==========================================================================
+def extend_to_head_noun(text: str, start: int, anchor: str) -> str:
+    """'RPA' followed by 'tools' -> 'RPA tools' (only if the longer phrase is still the first occurrence)."""
+    if not HEAD_NOUNS_ON:
+        return anchor
+    end = start + len(anchor)
+    m = re.match(r"\s+([A-Za-z][A-Za-z\-]*)", text[end:])
+    if not m or m.group(1).lower() not in HEAD_NOUNS:
+        return anchor
+    if len(anchor.split()) >= MAX_TERM_WORDS:
+        return anchor
+    longer = text[start:end + m.end()]
+    if text.find(longer) != start:
+        return anchor
+    return longer
+
+
+# words that say nothing on their own, as a whole anchor
+ANCHOR_JUNK = set("""both either neither all each every other others another such same here there
+now today also just only very really several many much few some any""".split())
+# an anchor may start with "the" / "a" ("The GEO Strategy Workbook") but not
+# with a preposition or joining word ("for content optimization")
+_LEAD_STOP = (STOP - {"the", "a", "an", "your", "our", "how", "what", "why", "when", "which", "who",
+                      "this", "these", "that", "those"}) | {
+    "across", "via", "per", "like", "including", "toward", "towards", "between", "through"}
+_TAIL_STOP = STOP | {"across", "over", "under", "between", "through", "via", "per", "within", "without",
+                     "like", "including", "toward", "towards", "against", "among", "around"}
+
+
+def _acronym_like(word: str) -> bool:
+    """CRM, APIs, OAuth, AIOps, GPT-4, Frase? -> names get no extra bar only if they look like one."""
+    return sum(c.isupper() for c in word) >= 2 or any(c.isdigit() for c in word)
+
+
+def anchor_ok(anchor: str, score: float) -> bool:
+    """
+    Anchor rules learned from labelled links (TESTING.md 'True precision'):
+      - no comma / semicolon inside ("tracking, monitor")
+      - never ends on a small word ("AI visibility across"), never starts
+        with a preposition / joining word ("for content optimization")
+      - not made only of filler ("both")
+      - an ordinary one-word anchor ("refresh", "Track", "citation") needs a
+        surer Jev fit (TERM_ONE_WORD_KEEP); acronyms / names don't
+    """
+    if any(ch in anchor for ch in ",;"):
+        return False
+    words = WORD_RE.findall(anchor)
+    if not words:
+        return False
+    low = [w.lower() for w in words]
+    if low[-1] in _TAIL_STOP or low[0] in _LEAD_STOP:
+        return False
+    if all(w in STOP or w in GENERIC or w in ANCHOR_JUNK for w in low):
+        return False
+    if len(words) == 1 and not _acronym_like(words[0]) and score < ONE_WORD_KEEP:
+        return False
+    return True
+
+
 def link_budget(nodes) -> int:
     words = sum(len(n.text.split()) for n in nodes)
     return max(1, math.ceil(words * LINK_DENSITY / 100))
 
 
+_HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
+
+
+class Crowding:
+    """
+    How busy each stretch of the post already is. Counts every link a reader
+    sees - links already in the post (external, CTAs, citations) plus the ones
+    we add - so a new link never lands where the text is already full.
+
+      paragraph full     : only if CROWD_WORDS_PER_LINK > 0 (off by default):
+                           links >= max(1, words // CROWD_WORDS_PER_LINK)
+                           (a short list item that already has a link is full)
+      neighbourhood full : CROWD_MAX links within any ~CROWD_SPAN-word stretch
+                           of consecutive paragraphs / list items
+    Short list items (<= CROWD_SHORT_ITEM words: "Related reading" lists,
+    tool lists) read as a list of resources, not cluttered prose: only their
+    own one-link limit applies. Their links still count toward the stretch
+    around them, so the prose next to a busy list stays calm.
+    Headings are not counted as text. CROWD=0 turns the rule off.
+    """
+
+    def __init__(self, nodes, on: Optional[bool] = None):
+        self.on = CROWD if on is None else on
+        body = [n for n in nodes if getattr(n, "tag_name", "p") not in _HEADINGS]
+        self.idx = {n.node_id: i for i, n in enumerate(body)}
+        self.words = [len(n.text.split()) for n in body]
+        self.links = [len(getattr(n, "existing_links", []) or []) for n in body]
+        self.tags = [getattr(n, "tag_name", "p") for n in body]
+        self.skipped: List[Tuple[str, int]] = []      # (node_id, page_id) we moved away from
+        # window starting at s runs to end[s]: the shortest stretch reaching CROWD_SPAN words
+        self.end, e, acc = [], 0, 0
+        for s in range(len(self.words)):
+            if e < s:
+                e, acc = s, 0
+            while e < len(self.words) and acc < CROWD_SPAN:
+                acc += self.words[e]
+                e += 1
+            self.end.append(e - 1)
+            acc -= self.words[s]
+
+    def _node_cap(self, i: int) -> int:
+        if WORDS_PER_LINK <= 0:
+            return 10 ** 6                       # off: MAX_LINKS_PER_NODE caps the paragraph instead
+        return max(1, self.words[i] // WORDS_PER_LINK)
+
+    def _windows(self, i: int):
+        s = i
+        while s >= 0 and self.end[s] >= i:
+            yield range(s, self.end[s] + 1)
+            s -= 1
+
+    def fits(self, node_id: str, anchor: str = "") -> bool:
+        if not self.on or node_id not in self.idx:
+            return True
+        i = self.idx[node_id]
+        if self.links[i] + 1 > self._node_cap(i):
+            return False
+        if self.tags[i] == "li" and self.words[i] <= SHORT_ITEM:
+            return True                                   # list of resources, not prose
+        return all(sum(self.links[j] for j in win) + 1 <= CROWD_MAX for win in self._windows(i))
+
+    def add(self, node_id: str) -> None:
+        if node_id in self.idx:
+            self.links[self.idx[node_id]] += 1
+
+    def crowded_spots(self) -> int:
+        """Linked paragraphs that break the rule: over their own cap, or in an over-full stretch."""
+        bad = 0
+        for i in range(len(self.words)):
+            if self.links[i] and (self.links[i] > self._node_cap(i) or
+                                  any(sum(self.links[j] for j in w) > CROWD_MAX for w in self._windows(i))):
+                bad += 1
+        return bad
+
+
+def post_layout(nodes) -> Tuple[Optional[str], Set[str]]:
+    """(opening paragraph's node id, ids of the intro's paragraphs = everything before the first H2)."""
+    opening, intro, in_intro = None, set(), True
+    for n in nodes:
+        tag = getattr(n, "tag_name", "p")
+        if tag == "h2":
+            in_intro = False
+        if tag in _HEADINGS or not (n.text or "").strip():
+            continue
+        if opening is None and len(n.text.split()) >= 6:
+            opening = n.node_id
+        if in_intro:
+            intro.add(n.node_id)
+    return opening, intro
+
+
 def select_links(found: List[TermLink], node_order: Dict[str, int], budget: int,
-                 used_pages: Optional[Dict[int, int]] = None, links_per_page: int = 1) -> List[TermLink]:
+                 used_pages: Optional[Dict[int, int]] = None, links_per_page: int = 1,
+                 crowd: Optional[Crowding] = None, commercial_max: Optional[int] = None,
+                 opening: Optional[str] = None, intro: Optional[Set[str]] = None) -> List[TermLink]:
     """
     Each page once (links_per_page), first mention preferred, at most
     MAX_LINKS_PER_NODE per paragraph, best scores first, within budget.
+    With `crowd`, a link whose spot is already crowded moves on to the page's
+    next mention (or gives way to the next-best link) instead of stacking.
+    `commercial_max`: at most this many links to product / solution / use-case
+    / integration / comparison / home pages (page_types.COMMERCIAL).
+    `opening` / `intro` (from post_layout): skip the opening paragraph when the
+    page has another mention, and make sure the intro gets one link.
     """
     used_pages = dict(used_pages or {})
+    if SKIP_OPENING and opening:
+        elsewhere = {t.page.id for t in found if t.node_id != opening}
+        found = [t for t in found if not (t.node_id == opening and t.page.id in elsewhere)]
     by_page: Dict[int, List[TermLink]] = defaultdict(list)
     for t in found:
         by_page[t.page.id].append(t)
@@ -344,6 +622,7 @@ def select_links(found: List[TermLink], node_order: Dict[str, int], budget: int,
     preferred = sorted(primary, key=lambda o: -o.score) + sorted(backup, key=lambda o: -o.score)
 
     chosen: List[TermLink] = []
+    n_commercial = 0
     per_node: Dict[str, int] = defaultdict(int)
     spans_used: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
     for t in preferred:
@@ -353,9 +632,36 @@ def select_links(found: List[TermLink], node_order: Dict[str, int], budget: int,
             continue
         if any(not (t.start + len(t.anchor) <= a or t.start >= b) for a, b in spans_used[t.node_id]):
             continue
+        if not anchor_ok(t.anchor, t.score):
+            continue
+        is_com = getattr(t.page, "page_type", "blog") in page_types.COMMERCIAL
+        if is_com and commercial_max is not None and n_commercial >= commercial_max:
+            continue
+        if crowd is not None and not crowd.fits(t.node_id, t.anchor):
+            crowd.skipped.append((t.node_id, t.page.id))
+            continue
+        if crowd is not None:
+            crowd.add(t.node_id)
+        n_commercial += int(is_com)
         chosen.append(t)
         used_pages[t.page.id] = used_pages.get(t.page.id, 0) + 1
         per_node[t.node_id] += 1
         spans_used[t.node_id].append((t.start, t.start + len(t.anchor)))
+
+    # the intro gets a link: editors almost always link the paragraph that
+    # introduces the topic. Move (or add) the best intro mention there.
+    if INTRO_LINK and intro and not any(t.node_id in intro for t in chosen):
+        cands = [t for t in found if t.node_id in intro and t.node_id != opening and t.score >= TERM_KEEP
+                 and anchor_ok(t.anchor, t.score) and per_node[t.node_id] < MAX_LINKS_PER_NODE
+                 and not (commercial_max is not None and n_commercial >= commercial_max
+                          and getattr(t.page, "page_type", "blog") in page_types.COMMERCIAL
+                          and t.page.id not in {c.page.id for c in chosen})]
+        if cands:
+            best = max(cands, key=lambda t: t.score)
+            had = [c for c in chosen if c.page.id == best.page.id]
+            chosen = [c for c in chosen if c.page.id != best.page.id]
+            if not had and len(chosen) >= budget and chosen:
+                chosen.remove(min(chosen, key=lambda c: c.score))      # stay within the budget
+            chosen.append(best)
     chosen.sort(key=lambda t: (node_order.get(t.node_id, 0), t.start))
     return chosen

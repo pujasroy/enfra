@@ -25,6 +25,17 @@ from parser import ParsedPost
 # Shared helper - used by URL_REPLACE, STRING_REPLACE, URL_STRING_REPLACE,
 # GENERATED_REPLACE and REMOVE_LINK to re-find the exact <a> a proposal
 # was made against, before touching it.
+def _unwrap_link(a) -> None:
+    """
+    Remove an <a> but keep its text. Some themes/page builders put link
+    styling INSIDE the anchor (e.g. Zapier wraps link text in <u>); left
+    behind, that markup keeps underlining text that is no longer a link.
+    """
+    for inner in a.find_all("u"):
+        inner.unwrap()
+    a.unwrap()
+
+
 def _find_anchor_tag(tag, anchor_text: str, href: str):
     """Locate the exact <a> inside `tag` that matches text+href."""
     for a in tag.find_all("a"):
@@ -263,7 +274,7 @@ def relocate_is_patchable(tag, old_anchor_text: str, old_href: str, new_anchor_t
     a = _find_anchor_tag(scratch, old_anchor_text, old_href)
     if a is None:
         return False
-    a.unwrap()
+    _unwrap_link(a)
     scratch.smooth()
     return phrase_is_patchable(scratch, new_anchor_text)
 
@@ -301,7 +312,7 @@ def _relocate_anchor(tag, old_anchor_text: str, old_href: str, new_anchor_text: 
     if a is None:
         return False
 
-    a.unwrap()
+    _unwrap_link(a)
     # unwrap() can leave the old anchor's text sitting right next to
     # sibling NavigableStrings without merging into one - which would
     # break _wrap_first_occurrence_in_link's per-text-node phrase search
@@ -432,7 +443,7 @@ def apply_edit(parsed: ParsedPost, edit: ValidatedEdit):
                 f"REMOVE_LINK: could not re-locate anchor "
                 f"'{edit.match_anchor_text}' -> '{edit.match_href}' in node {edit.node_id}"
             )
-        a.unwrap()
+        _unwrap_link(a)
 
     else:
         raise ValueError(f"Unknown operation {edit.operation}")

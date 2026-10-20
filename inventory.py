@@ -41,6 +41,8 @@ class Page:
     title: str
     meta: str = ""
     modified: str = ""
+    # blog / resource / product / solution / use_case / integration / ... (page_types.py)
+    page_type: str = "blog"
 
     @property
     def fingerprint(self) -> str:
@@ -84,8 +86,11 @@ def page_from_wp(post: Dict) -> Page:
         meta = _clean(exc.get("rendered", "") if isinstance(exc, dict) else (exc or ""))
     if meta.rstrip(".… ").lower() == title.lower():
         meta = ""
-    return Page(id=int(post["id"]), url=post.get("link") or post.get("url", ""),
-                title=title, meta=meta[:320], modified=str(post.get("modified") or ""))
+    import page_types
+    url = post.get("link") or post.get("url", "")
+    ptype = post.get("_page_type") or page_types.classify(url, post.get("_wp_type"), post.get("_sitemap"))
+    return Page(id=int(post["id"]), url=url, title=title, meta=meta[:320],
+                modified=str(post.get("modified") or ""), page_type=ptype)
 
 
 class Inventory:
@@ -114,7 +119,9 @@ class Inventory:
             data = json.load(fh)
         self.version = data.get("version", 0)
         self.synced_at = data.get("synced_at", 0.0)
-        self.pages = {int(k): Page(**v) for k, v in data.get("pages", {}).items()}
+        known = set(Page.__dataclass_fields__)
+        self.pages = {int(k): Page(**{f: x for f, x in v.items() if f in known})
+                      for k, v in data.get("pages", {}).items()}
         self.page_version = {int(k): v for k, v in data.get("page_version", {}).items()}
         self.removed_log = {int(k): v for k, v in data.get("removed_log", {}).items()}
 
@@ -157,7 +164,8 @@ class Inventory:
         return delta
 
     def sync_from_wp(self, wp) -> SyncDelta:
-        return self.sync([page_from_wp(p) for p in wp.list_inventory()])
+        # junk pages (login, legal, archives, ...) never enter the inventory
+        return self.sync([p for p in (page_from_wp(r) for r in wp.list_inventory()) if p.page_type != "junk"])
 
     # ------------------------------------------------------------- queries
     def changed_since(self, version: int) -> List[int]:

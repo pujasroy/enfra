@@ -65,12 +65,35 @@ class Case:
                          for p in seed if int(p["id"]) != int(meta["post_id"])}
             self.gold = json.load(open(os.path.join(case_dir, "gold.json"), encoding="utf-8"))["original_links"]
             self.name = meta["name"]
+            _alias_same_titles(self.pool)
         else:
             SITE = "https://zapier.com"
             self.before_html = json.load(open(LIVE_PATH, encoding="utf-8"))["content_html"]
             self.pool = load_pool()
             self.gold = json.load(open(GOLD_PATH, encoding="utf-8"))["original_links"]
             self.name = "zapier (legacy files)"
+
+
+def _alias_same_titles(pool: Dict[str, Dict]) -> None:
+    """
+    Pages sharing a title are one page under several URLs (an old slug that
+    redirects) - the engine keeps only one of them (jev_linker.duplicate_ids).
+    Score them as one: every alias gets the same "canon" key, so linking either
+    URL counts as linking the editor's page.
+    """
+    groups: Dict[str, List[str]] = {}
+    for key, p in pool.items():
+        t = re.sub(r"\W+", " ", (p.get("title") or "").lower()).strip()
+        if t:
+            groups.setdefault(t, []).append(key)
+    for keys in groups.values():
+        c = min(keys)
+        for k in keys:
+            pool[k]["canon"] = c
+
+
+def canon(pool: Dict[str, Dict], key: str) -> str:
+    return (pool.get(key) or {}).get("canon", key)
 
 
 def norm(url: str) -> str:
@@ -99,6 +122,10 @@ def after_html_from(path: str) -> Tuple[str, Optional[Dict]]:
     for head in soup.select(".panel-header"):
         if head.get_text(strip=True) == "After":
             body = head.find_next_sibling(class_="panel-body")
+            frame = body.find("iframe")
+            if frame is not None and frame.get("srcdoc"):   # newer reports render the post in a frame
+                inner = BeautifulSoup(frame["srcdoc"], "html.parser")
+                return inner.body.decode_contents(), None
             return body.decode_contents(), None
     sys.exit(f"{path}: couldn't find the 'After' panel - is this a run_live_demo report?")
 
@@ -123,7 +150,7 @@ def predicted_links(after_html: str, pool: Dict[str, Dict], before_html: str):
             page = pool.get(key)
             if page is None or (key, link.anchor_text.strip()) in before:
                 continue
-            out.append((n.node_id, link.anchor_text.strip(), key))
+            out.append((n.node_id, link.anchor_text.strip(), canon(pool, key)))
     return out
 
 
@@ -136,10 +163,20 @@ def gold_links(nodes, gold: List[Dict], pool: Dict[str, Dict]):
         if page is None:
             missing.append(g["anchor_text"])
             continue
+        key = canon(pool, key)
         anchor = g["anchor_text"].strip()
         low = anchor.lower()
-        hit = next((i for i in list(range(cursor, len(nodes))) + list(range(0, cursor))
-                    if low and low in nodes[i].text.lower()), None)
+        hit = None
+        ctx = words(g.get("context", ""))
+        if ctx:
+            # the paragraph the link actually sat in: contains the anchor and best matches its saved text
+            cands = [i for i in range(len(nodes)) if low and low in nodes[i].text.lower()]
+            if cands:
+                hit = max(cands, key=lambda i: (len(ctx & words(nodes[i].text)) / max(1, len(ctx | words(nodes[i].text))),
+                                                -abs(i - cursor)))
+        if hit is None:
+            hit = next((i for i in list(range(cursor, len(nodes))) + list(range(0, cursor))
+                        if low and low in nodes[i].text.lower()), None)
         if hit is None:
             missing.append(anchor)
             continue
@@ -202,7 +239,8 @@ def score(path: str, verbose: bool = True, case_dir: Optional[str] = None) -> Di
 
     # Why was each real link missed? Full funnel - needs the .json run file.
     KEEP = float(os.environ.get("JEV_KEEP", "0.70"))
-    TERM_KEEP = float(os.environ.get("TERM_KEEP", "0.70"))
+    import term_linker as _tl
+    TERM_KEEP = _tl.TERM_KEEP
     reasons: Dict[Tuple[str, str], str] = {}
     if run and ("jev" in run):
         jev = run.get("jev", {})
@@ -286,6 +324,33 @@ def score(path: str, verbose: bool = True, case_dir: Optional[str] = None) -> Di
                 print(f"  {c:>3}  {why}")
         print(f"row-by-row detail: {out_csv}")
     m["csv"] = out_csv
+
+    # True precision: an "extra" link (a page the editor didn't link) isn't
+    # necessarily wrong. A labels sheet lists every extra link once; mark each
+    # good / bad and re-run the score to get precision that counts good extras.
+    labels_path = os.path.splitext(path)[0] + "_labels.csv"
+    extras = [r for r in rows if r["type"] == "EXTRA"]   # pages the editor never linked anywhere
+    gold_page_links = sum(1 for p in pred if p[2] in gold_pages)
+    if not os.path.exists(labels_path):
+        if extras:
+            with open(labels_path, "w", newline="", encoding="utf-8") as fh:
+                w = csv.DictWriter(fh, fieldnames=["label", "node", "our_anchor", "page", "paragraph"])
+                w.writeheader()
+                for r in extras:
+                    w.writerow({"label": "", "node": r["node"], "our_anchor": r["our_anchor"],
+                                "page": r["page"], "paragraph": r["paragraph"]})
+            if verbose:
+                print(f"label the {len(extras)} extra links (good/bad) in {labels_path} for true precision")
+    else:
+        with open(labels_path, encoding="utf-8") as fh:
+            lab = {(r["node"], r["our_anchor"], r["page"]): r["label"].strip().lower() for r in csv.DictReader(fh)}
+        good = sum(1 for r in extras if lab.get((r["node"], r["our_anchor"], r["page"])) in ("good", "g", "1", "yes", "y"))
+        judged = sum(1 for r in extras if lab.get((r["node"], r["our_anchor"], r["page"])) not in (None, ""))
+        if judged:
+            m["true_precision"] = (gold_page_links + good) / max(1, len(pred))
+            if verbose:
+                print(f"true precision   {m['true_precision']:.0%}   (editor's pages + {good} extra links you marked good; "
+                      f"{judged}/{len(extras)} extras labelled)")
     from collections import Counter as _C
     m["miss_reasons"] = dict(_C(reason_group(r) for r in reasons.values()))
     m["exact_hits"] = len(exact)
@@ -311,12 +376,98 @@ def compare(paths: List[str], case_dir: Optional[str] = None) -> List[Dict]:
     return results
 
 
+def replay(run_json: str, case_dir: Optional[str], keep: float, density: float,
+           per_node: int = 2, slack: Optional[float] = None, crowd: Optional[bool] = None) -> Dict:
+    """
+    Re-run ONLY the term-link selection with different settings, using the Jev
+    scores saved in a run's JSON - no API calls, no cost. Fallback links are
+    left out, so this measures the term-first path alone.
+    """
+    import term_linker as tl
+    from inventory import Page
+    run = json.load(open(run_json, encoding="utf-8"))
+    case = Case(case_dir)
+    nodes = parse_post(case.before_html).nodes
+    order = {n.node_id: i for i, n in enumerate(nodes)}
+    words = sum(len(n.text.split()) for n in nodes if n.tag_name not in ("h1", "h2", "h3", "h4", "h5", "h6"))
+    gold, _ = gold_links(nodes, case.gold, case.pool)
+    gold_pages = {g[2] for g in gold}
+    gold_np = {(g[0], g[2]) for g in gold}
+    found, ids = [], {}
+    for nid, terms in run.get("term_trace", {}).items():
+        for t in terms:
+            fits = {}
+            for u, f in t["fit"].items():
+                if u:
+                    k = canon(case.pool, norm(u))
+                    fits[k] = max(f, fits.get(k, 0))
+            if t.get("choice") == "none" and t.get("choice_conf", 0) >= 0.6:
+                fits = {u: f for u, f in fits.items() if f >= 0.85}
+            if not fits:
+                continue
+            u, f = max(fits.items(), key=lambda kv: kv[1])
+            if f < keep:
+                continue
+            ids.setdefault(u, len(ids))
+            found.append(tl.TermLink(nid, t["term"], t["start"], Page(ids[u], u, u), f, 0.0))
+    old = (tl.MAX_LINKS_PER_NODE, tl.FIRST_MENTION_SLACK)
+    tl.MAX_LINKS_PER_NODE, tl.FIRST_MENTION_SLACK = per_node, (tl.FIRST_MENTION_SLACK if slack is None else slack)
+    try:
+        cr = tl.Crowding(nodes, on=crowd)
+        import jev_linker as _jl
+        opening, intro = tl.post_layout([n for n in nodes if _jl.is_linkable(n) or n.tag_name in _jl.HEADING_TAGS])
+        chosen = tl.select_links(found, order, max(1, -(-int(words * density) // 100)), crowd=cr,
+                                 opening=opening, intro=intro)
+    finally:
+        tl.MAX_LINKS_PER_NODE, tl.FIRST_MENTION_SLACK = old
+    pages = {t.page.url for t in chosen}
+    # how cluttered does the result look? same yardstick for us and the editors
+    ours = tl.Crowding(nodes, on=True)
+    for t in chosen:
+        ours.add(t.node_id)
+    theirs = tl.Crowding(nodes, on=True)
+    for g in gold:
+        theirs.add(g[0])
+    return {"links": len(chosen), "gold": len(gold), "hit_pages": len(pages & gold_pages),
+            "gold_pages": len(gold_pages), "pred_pages": len(pages),
+            "placed": len({(t.node_id, t.page.url) for t in chosen} & gold_np),
+            "crowded": ours.crowded_spots(), "crowded_gold": theirs.crowded_spots()}
+
+
+def sweep(runs: List[Tuple[str, Optional[str]]], keeps=(0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8),
+          densities=(1.0, 1.5)) -> None:
+    """Pooled recall / precision / placement across cases for each setting."""
+    print(f"\nreplaying {len(runs)} run(s) from saved Jev scores (free) - term links only")
+    print("crowding = the CROWD rule (term_linker.py); 'crowded spots' = linked paragraphs breaking it,"
+          " counted the same way for the editors' real links")
+    print(f"{'TERM_KEEP':>9}{'density':>9}{'crowding':>10}{'links':>7}{'recall':>8}{'prec.':>7}{'place':>7}"
+          f"{'crowded spots':>15}")
+    for keep in keeps:
+        for dens in densities:
+            for crowd in (False, True):
+                tot = {"links": 0, "gold": 0, "hit_pages": 0, "gold_pages": 0, "pred_pages": 0, "placed": 0,
+                       "crowded": 0, "crowded_gold": 0}
+                for rj, cd in runs:
+                    r = replay(rj, cd, keep, dens, crowd=crowd)
+                    for k in tot:
+                        tot[k] += r[k]
+                print(f"{keep:>9.2f}{dens:>9.1f}{'on' if crowd else 'off':>10}{tot['links']:>7}"
+                      f"{tot['hit_pages'] / max(1, tot['gold_pages']):>8.0%}"
+                      f"{tot['hit_pages'] / max(1, tot['pred_pages']):>7.0%}"
+                      f"{tot['placed'] / max(1, tot['gold']):>7.0%}"
+                      f"{tot['crowded']:>7} (editors {tot['crowded_gold']})")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("runs", nargs="+", help="report .html or run .json")
     ap.add_argument("--case", help="test case folder (default: the original Zapier files)")
+    ap.add_argument("--sweep", action="store_true", help="replay term-link selection at several thresholds (free)")
     a = ap.parse_args()
-    compare(a.runs, a.case)
+    if a.sweep:
+        sweep([(r, a.case) for r in a.runs if r.endswith(".json")])
+    else:
+        compare(a.runs, a.case)
 
 
 if __name__ == "__main__":

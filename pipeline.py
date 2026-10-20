@@ -42,6 +42,16 @@ Order of operations (matches the numbered list from the conversation):
                                     a revision snapshot taken automatically
                                     inside WordPressClient.push_post_html
 
+EXTERNAL LINKS ARE NEVER MODIFIED. Links to other websites, same-page
+"#section" anchors, mailto: and tel: links are left exactly as they are -
+never replaced, re-pointed, re-worded or removed - enforced three times:
+  - link_health.py only ever repairs dead INTERNAL links;
+  - any proposal that would edit an existing non-internal link is rejected
+    before validation (_touches_protected_link);
+  - _run_safety_checks() compares every such link before and after, and
+    aborts the write if a single one changed or disappeared.
+New links are only ever added around plain text, never inside an existing link.
+
 Also point 7 (review surface) is represented here as `dry_run=True`, which
 runs everything up to the patch and returns a diff WITHOUT writing to
 WordPress - that's the hook your UI would call for "show me the changes,
@@ -59,11 +69,16 @@ from llm_proposer_minimax import propose_edits_for_nodes_batch
 from link_health import find_broken_links, build_fix_for_broken_link
 from inventory import Inventory, Page
 from jev_linker import select_targets, JevStats, NodeDecision
+import term_linker
+import site_settings
 import site_anchors
 
 # MiniMax anchors longer than this are rejected before validation - real
 # editors link short terms (Zapier's average is ~3 words).
 MAX_ANCHOR_WORDS = int(os.environ.get("MAX_ANCHOR_WORDS", "5"))
+# A reworded link (GENERATED_INJECTION) may replace at most this many words of
+# the editor's text ("pages losing traction" -> "decaying content pages").
+MAX_REWORD_WORDS = int(os.environ.get("MAX_REWORD_WORDS", "6"))
 from validator import validate_all
 from patcher import apply_all
 from models import ValidatedEdit, LinkProposal, Operation, Candidate
@@ -144,10 +159,43 @@ def _to_candidate(page: Page) -> Candidate:
     return Candidate(target_post_id=page.id, title=page.title, url=page.url, excerpt=page.meta)
 
 
+def _is_protected_href(href: str, site_domain: str) -> bool:
+    """True for links this tool must never touch: other websites, #anchors, mailto:, tel:..."""
+    from urllib.parse import urljoin
+    href = (href or "").strip()
+    if not href or href.startswith("#") or href.lower().startswith(("mailto:", "tel:", "javascript:", "sms:")):
+        return True
+    url = urljoin(site_domain, href)
+    host = urlparse(url).netloc.lower()
+    return not host or host != urlparse(site_domain).netloc.lower()
+
+
+def _protected_links(html: str, site_domain: str):
+    """Multiset of (href, visible text) for every protected link in the html."""
+    from bs4 import BeautifulSoup
+    from collections import Counter
+    out = Counter()
+    for a in BeautifulSoup(html, "html.parser").find_all("a"):
+        href = a.get("href", "")
+        if _is_protected_href(href, site_domain):
+            out[(href.strip(), " ".join(a.get_text(" ", strip=True).split()))] += 1
+    return out
+
+
+# operations that add a brand-new <a> (as opposed to editing an existing one)
+_ADDS_A_LINK = {Operation.INJECTION, Operation.GENERATED_INJECTION}
+
+
+def _touches_protected_link(p: LinkProposal, site_domain: str) -> bool:
+    return bool(p.existing_href) and _is_protected_href(p.existing_href, site_domain)
+
+
 def _run_safety_checks(
     original_html: str,
     new_html: str,
     expected_removals: int = 0,
+    site_domain: Optional[str] = None,
+    added_links=None,
 ) -> Tuple[bool, List[str]]:
     """
     Point 6: pre-write safety net. Cheap structural assertions that catch
@@ -186,10 +234,29 @@ def _run_safety_checks(
             f"only {expected_removals} REMOVE_LINK edits were applied. Aborting write."
         )
 
+    # External links / #anchors / mailto: must come through byte-for-byte:
+    # same href, same visible text, same count.
+    if site_domain:
+        before = _protected_links(original_html, site_domain)
+        after = _protected_links(new_html, site_domain)
+        # Links WE added to the client's own pages on another host (blog.x.com
+        # -> www.x.com/products/) look "external" by host; they are expected.
+        # Every link that was already there must still come through untouched.
+        if added_links:
+            after = after - added_links
+        if before != after:
+            ok = False
+            lost = list((before - after).elements())[:3]
+            added = list((after - before).elements())[:3]
+            notes.append(
+                f"EXTERNAL/NON-INTERNAL LINKS CHANGED: missing {lost or 'none'}, unexpected {added or 'none'}. "
+                "This tool never edits external links. Aborting write."
+            )
+
     if not notes:
         notes.append(
             "Safety checks passed: image count unchanged, link count did not drop "
-            "beyond the deliberate REMOVE_LINK edits."
+            "beyond the deliberate REMOVE_LINK edits, every external link unchanged."
         )
 
     return ok, notes
@@ -211,9 +278,13 @@ def refresh_internal_links(
     site_domain = wp.resolve_permalink(post_id)
 
     # STEP 2: inventory (titles + metas), delta-synced against WordPress.
+    site_key = urlparse(wp.base_url).netloc or wp.base_url
+    settings = site_settings.load(site_key)
+    if settings.extra_sitemaps and hasattr(wp, "extra_sitemaps") and not wp.extra_sitemaps:
+        wp.extra_sitemaps = list(settings.extra_sitemaps)    # pages outside WordPress (another CMS)
+        wp._inventory_cache = None
     inv = inventory or Inventory.for_site(wp.base_url)
     delta = inv.sync_from_wp(wp)
-    site_key = urlparse(wp.base_url).netloc or wp.base_url
 
     # STEP 1.5 (detect): dead existing links per node. Found first so those
     # nodes are always sent through Jev, even headings, for a repair target.
@@ -228,7 +299,7 @@ def refresh_internal_links(
     try:
         decisions, jev_stats = select_targets(
             parsed, post_id, inv, site_key, force_node_ids=broken_by_node.keys(),
-            site_anchors=site_anchors.load(site_key, exclude_source=post_id),
+            site_anchors=site_anchors.load(site_key, exclude_source=post_id), settings=settings,
         )
     except Exception as exc:
         return RefreshResult(
@@ -272,9 +343,16 @@ def refresh_internal_links(
     if nodes_needing_llm:
         for p in propose_edits_for_nodes_batch(nodes_needing_llm, all_nodes_in_order=parsed.nodes):
             words = len((p.generated_text or p.new_anchor_text or "").split())
+            replaced = len((p.existing_plain_text or "").split()) if p.generated_text else 0
             if words > MAX_ANCHOR_WORDS:
                 pre_rejected.append((p, f"Anchor has {words} words (max {MAX_ANCHOR_WORDS}) - "
                                         "editors link short terms, not clauses."))
+            elif not term_linker.anchor_ok(p.generated_text or p.new_anchor_text or "", 1.0):
+                pre_rejected.append((p, f"Anchor {(p.generated_text or p.new_anchor_text)!r} breaks the anchor rules "
+                                        "(comma inside, or starts / ends on a small word, or filler only)."))
+            elif replaced > MAX_REWORD_WORDS:
+                pre_rejected.append((p, f"Rewording would replace {replaced} words (max {MAX_REWORD_WORDS}) - "
+                                        "only a short phrase may be reworded, never a sentence."))
             else:
                 proposals.append(p)
 
@@ -284,6 +362,16 @@ def refresh_internal_links(
     # that catch a phrase spanning an inline tag boundary (<strong>/<em>)
     # before that ever reaches the patcher - see validator.py's
     # _check_anchor_is_patchable.
+    # Never edit an existing link that isn't one of this site's own pages.
+    kept = []
+    for p in proposals:
+        if _touches_protected_link(p, site_domain):
+            pre_rejected.append((p, f"Would edit an external / non-internal link ({p.existing_href}) - "
+                                    "external links are never modified."))
+        else:
+            kept.append(p)
+    proposals = kept
+
     accepted, rejected = validate_all(proposals, parsed, wp, current_post_id=post_id)
     rejected = pre_rejected + rejected
 
@@ -303,7 +391,12 @@ def refresh_internal_links(
     # only ones allowed to shrink the link count, so we count them and
     # tell the safety check to permit exactly that much of a drop.
     expected_removals = sum(1 for e in accepted if e.operation == Operation.REMOVE_LINK)
-    safety_ok, safety_notes = _run_safety_checks(original_html, new_html, expected_removals)
+    from collections import Counter as _Counter
+    added_links = _Counter((e.new_href.strip(), " ".join((e.new_anchor_text or "").split()))
+                           for e in accepted if e.new_href and e.operation in _ADDS_A_LINK
+                           and _is_protected_href(e.new_href, site_domain))
+    safety_ok, safety_notes = _run_safety_checks(original_html, new_html, expected_removals, site_domain,
+                                                 added_links=added_links)
 
     # Generated-content edits (GENERATED_REPLACE / GENERATED_INJECTION) are
     # never allowed to auto-publish, no matter what the caller passed for

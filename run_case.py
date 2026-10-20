@@ -6,6 +6,7 @@ run_case.py - refresh a test page and score it against its real links, in one go
     python3 run_case.py tests/enfra-12 --compare v2 v3                # score earlier runs side by side
     python3 run_case.py --all tests --label v4                        # every case + a cross-site summary
     python3 run_case.py --all tests --label v4 --only ahrefs,backlinko
+    python3 run_case.py --sweep v4                                    # best thresholds across all cases, free
 
 Each run writes into the case folder:
     report_<label>.html   before/after view (open in a browser)
@@ -65,7 +66,8 @@ class CaseWP:
     def list_inventory(self):
         return [{"id": pid, "link": p["url"], "title": {"rendered": p["title"]},
                  "excerpt": {"rendered": p.get("excerpt", "")}, "modified": p.get("modified", ""),
-                 "status": p.get("status", "publish"), "meta_description": p.get("meta_description", "")}
+                 "status": p.get("status", "publish"), "meta_description": p.get("meta_description", ""),
+                 **({"_page_type": p["page_type"]} if p.get("page_type") else {})}
                 for pid, p in self.posts.items()]
 
     def live_permalinks(self):
@@ -173,7 +175,20 @@ def main():
     ap.add_argument("--label", default=time.strftime("run_%m%d_%H%M"))
     ap.add_argument("--no-anchors", action="store_true", help="don't learn anchors from the site's other posts")
     ap.add_argument("--compare", nargs="+", metavar="LABEL", help="only score these earlier runs side by side")
+    ap.add_argument("--sweep", metavar="LABEL", help="replay run LABEL of every case at several thresholds (free)")
+    ap.add_argument("--root", default="tests", help="with --sweep: where the cases are")
     a = ap.parse_args()
+    if a.sweep:
+        import score_against_gold as sg
+        runs = []
+        for d in sorted(os.listdir(a.root)):
+            rj = os.path.join(a.root, d, f"report_{a.sweep}.json")
+            if os.path.exists(rj):
+                runs.append((rj, os.path.join(a.root, d)))
+        if not runs:
+            ap.error(f"no tests/*/report_{a.sweep}.json found")
+        sg.sweep(runs)
+        return
     if a.all:
         run_all(a.all, a.label, a.only, a.no_anchors)
         return
