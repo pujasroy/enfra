@@ -1,0 +1,17 @@
+# Netlify serves this folder; every /api/... request is forwarded to the topic-map server
+# on Render (the "topic-maps" service in render.yaml). Replace the address below with that
+# service's URL, e.g. https://topic-maps.onrender.com
+[build]
+  publish = "."
+
+[[redirects]]
+  from = "/api/*"
+  to = "https://YOUR-RENDER-SERVICE.onrender.com/api/:splat"
+  status = 200
+  force = true
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Frame-Options = "DENY"
+    Referrer-Policy = "strict-origin-when-cross-origin"

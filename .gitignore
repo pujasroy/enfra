@@ -23,3 +23,8 @@ wp_zapier_state.json
 tests/*/report_*
 tests/_page_meta_cache.json
 inventory/*_anchors.json
+
+# web app runs (pasted pages + results)
+webapp/runs/
+topic_test/
+webapp/maps/

@@ -1,0 +1,40 @@
+# One-click deploy on Render (render.com -> New -> Blueprint -> pick this repo)
+services:
+  - type: web
+    name: internal-link-refresh
+    runtime: docker
+    plan: starter            # 'free' works too, but sleeps when idle and loses its caches on restart
+    healthCheckPath: /api/config
+    envVars:
+      - key: TYPESAFE_API_KEY
+        sync: false          # you paste the value in Render's dashboard
+      - key: MINIMAX_API_KEY
+        sync: false
+      - key: APP_PASSWORD
+        sync: false          # optional - testers type it once
+      - key: MAX_PAGES_TO_FETCH
+        value: "1500"
+
+  # The topic-map app on its own (enter a website, get its map). Netlify's map_web/ forwards /api here.
+  - type: web
+    name: topic-maps
+    runtime: docker
+    plan: starter            # maps are files on disk: they survive restarts only on the disk below (paid plans)
+    healthCheckPath: /api/config
+    envVars:
+      - key: APP_MODULE
+        value: webapp.map_server:app
+      - key: TYPESAFE_API_KEY
+        sync: false
+      - key: MINIMAX_API_KEY
+        sync: false
+      - key: APP_PASSWORD
+        sync: false
+      - key: MAX_PAGES_TO_FETCH
+        value: "1500"
+      - key: MAPS_DIR
+        value: /data/maps
+    disk:
+      name: maps
+      mountPath: /data
+      sizeGB: 1

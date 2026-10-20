@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Topic map</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+  <!-- 1. enter a site -->
+  <main id="screen-home" class="home">
+    <div class="home-col">
+      <h1>Map any website's topics</h1>
+      <p class="lede">Enter a site. We read its sitemap, name its topics, and sort every page into them.
+        Then pick any page to see which topics it covers, paragraph by paragraph.</p>
+      <form id="form" novalidate>
+        <label class="field">
+          <span class="field-label">Website</span>
+          <input id="site" type="text" inputmode="url" autocomplete="url" placeholder="example.com" required>
+        </label>
+        <details class="more">
+          <summary>Sitemap location</summary>
+          <label class="field">
+            <span class="field-label">Sitemap URL <span class="hint">only if the site's sitemap isn't found on its own</span></span>
+            <input id="sitemap" type="url" placeholder="https://example.com/sitemap_index.xml">
+          </label>
+        </details>
+        <label class="field" id="pw-field" hidden>
+          <span class="field-label">Password</span>
+          <input id="password" type="password" autocomplete="current-password">
+        </label>
+        <p id="form-error" class="form-error" role="alert" hidden></p>
+        <div class="actions">
+          <button class="primary" id="go" type="submit">Build the map</button>
+          <span class="hint" id="mock-note" hidden>Demo mode: topics and scores are simulated, nothing is charged.</span>
+        </div>
+      </form>
+      <section class="maps-list" id="maps-section" hidden>
+        <h2>Sites already mapped</h2>
+        <ul id="maps"></ul>
+      </section>
+    </div>
+  </main>
+
+  <!-- 2. building -->
+  <main id="screen-build" class="home" hidden>
+    <div class="home-col">
+      <h1 id="build-title">Mapping…</h1>
+      <p class="lede">The first map of a site takes a few minutes: every page's title is read once and kept.</p>
+      <ol class="steps" id="steps">
+        <li data-step="sitemap">Read the site's sitemap</li>
+        <li data-step="titles">Read page titles and descriptions</li>
+        <li data-step="naming">Name the site's topics (MiniMax)</li>
+        <li data-step="sorting">Sort every page into its topics (Jev)</li>
+      </ol>
+      <p class="stage" id="stage" aria-live="polite"></p>
+      <pre class="log" id="log" aria-hidden="true"></pre>
+      <div class="error-box" id="build-error" role="alert" hidden></div>
+      <button class="ghost" id="build-back">Back</button>
+    </div>
+  </main>
+
+  <!-- 3. the map -->
+  <div id="screen-map" hidden>
+    <header class="topbar">
+      <div class="brand">
+        <button class="ghost small" id="home">← All sites</button>
+        <div>
+          <h1 id="site-name"></h1>
+          <p class="sub" id="site-sub"></p>
+        </div>
+      </div>
+      <div class="controls">
+        <div class="ctl">
+          <span class="ctl-label">A topic counts as matched at <b id="t-val"></b></span>
+          <input type="range" id="t" min="0.5" max="3" step="0.25" value="1">
+          <span class="scale"><span>0 absent</span><span>1 in passing</span><span>2 discussed</span><span>3 main subject</span></span>
+        </div>
+        <fieldset class="ctl levels">
+          <legend class="ctl-label">Levels</legend>
+          <label><input type="checkbox" data-level="post" checked><i class="sw sw-post"></i>Whole page</label>
+          <label><input type="checkbox" data-level="section" checked><i class="sw sw-section"></i>Section</label>
+          <label><input type="checkbox" data-level="paragraph" checked><i class="sw sw-para"></i>Paragraph</label>
+        </fieldset>
+        <label class="ctl">
+          <span class="ctl-label">Find a topic</span>
+          <input type="search" id="q" placeholder="e.g. content refresh">
+        </label>
+      </div>
+    </header>
+
+    <main class="layout">
+      <aside class="pages" aria-label="Pages on this site">
+        <div class="pages-head">
+          <input type="search" id="pq" placeholder="Search this site's pages" aria-label="Search pages">
+          <select id="ptype" aria-label="Page type"></select>
+          <p class="muted" id="pcount"></p>
+        </div>
+        <ul id="plist" class="plist"></ul>
+      </aside>
+
+      <section class="map-wrap" aria-label="Topic map">
+        <div class="map-head">
+          <p id="lens" class="lens" hidden></p>
+          <p class="hint" id="map-hint">Click a broad topic to zoom in, a subtopic to see its pages. Scroll to zoom, drag to move.</p>
+          <button class="ghost small" id="reset">Reset view</button>
+        </div>
+        <svg id="map" role="img" aria-label="Broad topics as large circles, their subtopics as smaller circles inside, sized by number of pages"></svg>
+        <div class="legend" aria-hidden="true">
+          <span><i class="dot d-post"></i>matched by the whole page</span>
+          <span><i class="dot d-section"></i>by a section only</span>
+          <span><i class="dot d-para"></i>by a paragraph only</span>
+          <span><i class="dot d-none"></i>not matched</span>
+          <span><i class="badge">3</i>the page's current links into it</span>
+        </div>
+        <div class="tip" id="tip" hidden></div>
+      </section>
+
+      <aside class="panel" aria-label="Details">
+        <div class="tabs" role="tablist">
+          <button role="tab" data-tab="summary" aria-selected="true">Page</button>
+          <button role="tab" data-tab="topic" aria-selected="false">Subtopic</button>
+          <button role="tab" data-tab="paras" aria-selected="false">Paragraphs</button>
+        </div>
+        <div class="tab-body" id="tab-summary"></div>
+        <div class="tab-body" id="tab-topic" hidden></div>
+        <div class="tab-body" id="tab-paras" hidden></div>
+      </aside>
+    </main>
+  </div>
+
+  <script src="d3.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

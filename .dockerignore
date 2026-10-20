@@ -1,0 +1,16 @@
+.env
+.venv
+.git
+__pycache__
+tests
+inventory
+jev_answer_cache.json
+jev_stage1_cache.json
+report_*
+zapier_*.json
+wp_seed_data.json
+*.html
+!webapp/static/*.html
+webapp/runs
+!map_web/*.html
+webapp/maps
