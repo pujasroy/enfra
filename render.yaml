@@ -3,7 +3,7 @@ services:
   - type: web
     name: internal-link-refresh
     runtime: docker
-    plan: starter            # 'free' works too, but sleeps when idle and loses its caches on restart
+    plan: free               # 'starter' (paid) stays awake and keeps its caches
     healthCheckPath: /api/config
     envVars:
       - key: TYPESAFE_API_KEY
@@ -19,7 +19,7 @@ services:
   - type: web
     name: topic-maps
     runtime: docker
-    plan: starter            # maps are files on disk: they survive restarts only on the disk below (paid plans)
+    plan: free               # sleeps after ~15 min unused; saved maps are wiped when it sleeps or restarts
     healthCheckPath: /api/config
     envVars:
       - key: APP_MODULE
@@ -32,9 +32,3 @@ services:
         sync: false
       - key: MAX_PAGES_TO_FETCH
         value: "1500"
-      - key: MAPS_DIR
-        value: /data/maps
-    disk:
-      name: maps
-      mountPath: /data
-      sizeGB: 1
