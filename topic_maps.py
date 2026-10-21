@@ -24,6 +24,8 @@ into subtopics one broad topic at a time.
 Environment:
   MAPS_DIR        where maps are saved (default webapp/maps; on Render use a persistent disk)
   MAP_MAX_PAGES   pages sorted per site (default 6000)
+  MAP_PARALLEL    map builds running at once (default 3; others wait for a free slot)
+  PAGE_PARALLEL   page scores running at once (default 3)
   MAX_PAGES_TO_FETCH  titles + metas fetched per site (default 1500; the rest get a title from the URL)
 MAIN NAMES
   start(kind, host, target, fn) -> MapJob   run a build / score in a background thread, with progress
@@ -102,7 +104,7 @@ def _load(path, default=None):
 
 def _save(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = f"{path}.{threading.get_ident()}.tmp"          # unique: several jobs may save at once
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False, separators=(",", ":"))
     os.replace(tmp, path)
@@ -167,13 +169,13 @@ def _jev():
 
 
 # ==========================================================================
-# jobs (one map build and one page score at a time; the rest wait)
+# jobs (up to MAP_PARALLEL map builds and PAGE_PARALLEL page scores at once; the rest wait)
 # ==========================================================================
 class MapJob:
     def __init__(self, kind: str, host: str, target: str):
         self.id = uuid.uuid4().hex[:12]
         self.kind, self.host, self.target = kind, host, target
-        self.status, self.step, self.stage = "queued", "", "Waiting for the previous job to finish..."
+        self.status, self.step, self.stage = "queued", "", "Waiting for a free slot..."
         self.lines: List[str] = []
         self.created = time.time()
         self.error = ""
@@ -192,7 +194,11 @@ class MapJob:
 
 
 JOBS: Dict[str, MapJob] = {}
-_LOCKS = {"map": threading.Lock(), "page": threading.Lock()}
+# How many jobs of each kind run at the same time. More = less waiting, but more memory on
+# the (small, free) server and more parallel Jev / MiniMax requests (rate limits).
+PARALLEL = {"map": max(1, int(os.environ.get("MAP_PARALLEL", "3"))),
+            "page": max(1, int(os.environ.get("PAGE_PARALLEL", "3")))}
+_SLOTS = {kind: threading.BoundedSemaphore(n) for kind, n in PARALLEL.items()}
 
 
 def start(kind: str, host: str, target: str, fn: Callable[[MapJob], None]) -> MapJob:
@@ -202,10 +208,16 @@ def start(kind: str, host: str, target: str, fn: Callable[[MapJob], None]) -> Ma
         if j.kind == kind and j.host == host and j.target == target and j.status in ("queued", "running"):
             return j
     job = MapJob(kind, host, target)
+    busy = sum(1 for j in JOBS.values() if j.kind == kind and j.status in ("queued", "running"))
+    if busy >= PARALLEL[kind]:
+        ahead = busy - PARALLEL[kind]                     # others already waiting before this one
+        job.stage = (f"Waiting for a free slot: {PARALLEL[kind]} {'maps' if kind == 'map' else 'pages'} "
+                     f"run at once" + (f", {ahead} waiting ahead of yours" if ahead else "")
+                     + ". It starts by itself.")
     JOBS[job.id] = job
 
     def run():
-        with _LOCKS[kind]:
+        with _SLOTS[kind]:
             try:
                 fn(job)
                 job.status = "done"

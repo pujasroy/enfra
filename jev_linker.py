@@ -261,7 +261,7 @@ class JevClient:
     def flush(self) -> None:
         with self._lock:
             if self._dirty and not self.mock:
-                _save_json(ANSWER_CACHE_PATH, dict(self._cache))
+                _save_json(ANSWER_CACHE_PATH, dict(self._cache), merge=True)
                 self._dirty = 0
 
     def ask(self, stage: str, state: Dict, spec: Dict[str, Dict]) -> Dict[str, Dict]:
@@ -364,11 +364,18 @@ def _load_json(path, default):
         return default
 
 
-def _save_json(path, data):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh)
-    os.replace(tmp, path)
+_FILE_LOCK = threading.Lock()   # several jobs (web app) may save the same cache file at once
+
+
+def _save_json(path, data, merge=False):
+    """Write atomically. merge=True keeps entries another job saved meanwhile (answer cache)."""
+    with _FILE_LOCK:
+        if merge:
+            data = {**_load_json(path, {}), **data}
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, path)
 
 
 # ==========================================================================
