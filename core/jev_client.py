@@ -139,7 +139,7 @@ class JevStats:
             out.append(f"writer pointers: {self.title_links_found} exact page titles found, "
                        f"{self.cue_fallback} 'check out our guide on...' paragraphs sent to MiniMax")
         if self.comma_anchors[0]:
-            out.append(f"comma anchors: {self.comma_anchors[0]} checked by Jev, {self.comma_anchors[1]} read as one name")
+            out.append(f"punctuated anchors: {self.comma_anchors[0]} checked by Jev, {self.comma_anchors[1]} read as one name")
         if self.cluster_note:
             out.append(f"cluster: {self.cluster_note}")
         if self.crowd_moved or self.crowd_dropped:
@@ -272,7 +272,7 @@ def _mock_answer(state: Dict, spec: Dict) -> Dict:
         scores[NONE_KEY] = 0.6 if best < 0.34 else 0.02
         tot = sum(scores.values()) or 1
         probs = {k: round(v / tot, 3) for k, v in scores.items()}
-        top = max(probs, key=probs.get)
+        top = max(probs, key=lambda k: probs[k])
         out[qid] = {"choice": top, "probabilities": probs, "confidence": probs[top]}
     return out
 

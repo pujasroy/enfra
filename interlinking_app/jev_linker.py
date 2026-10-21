@@ -554,8 +554,9 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
             titled = term_linker.title_matches(linkable, inv, exclude_ids=blocked)
             found += titled
             stats.title_links_found = len(titled)
-            # an anchor with a comma / semicolon: Jev decides if the whole phrase is one name there
-            commas = [t for t in found if t.kind != "title" and any(c in t.anchor for c in ",;")]
+            # an anchor with punctuation inside (, ; : ? brackets): Jev decides if the whole phrase is one name there
+            commas = [t for t in found if t.kind != "title" and term_linker.needs_punct_check(t.anchor)
+                      and not term_linker.unbalanced(t.anchor)]
             if commas:
                 text_of_node = {n.node_id: n.text for n in parsed.nodes}
                 scores = term_linker.judge_punctuation(jev, [(text_of_node[t.node_id], t.anchor, t.page)

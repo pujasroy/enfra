@@ -425,7 +425,8 @@ class AnchorQualityTest(unittest.TestCase):
         self.assertTrue(ok("refresh", 0.80))                    # ...fine when Jev is sure
         self.assertTrue(ok("CRM", 0.60))                        # acronyms / names: normal bar
         self.assertTrue(ok("OAuth", 0.60))
-        self.assertTrue(ok("Decay: How to Fix", 0.9))           # a title fragment editors use
+        self.assertFalse(ok("Decay: How to Fix", 0.9))          # a colon fragment needs Jev's check...
+        self.assertTrue(ok("Decay: How to Fix", 0.9, punct_ok=True))   # ...and is fine once Jev reads it as one name
         self.assertTrue(ok("AI visibility", 0.6))
 
     def test_old_url_of_the_same_post_is_never_a_target(self):

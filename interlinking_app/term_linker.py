@@ -617,15 +617,18 @@ def _acronym_like(word: str) -> bool:
 def anchor_ok(anchor: str, score: float, punct_ok: bool = False) -> bool:
     """
     Anchor rules learned from labelled links (TESTING.md 'True precision'):
-      - no comma / semicolon inside ("tracking, monitor") - unless Jev confirmed the whole phrase
-        is one name in that paragraph (punct_ok, from judge_punctuation)
+      - no punctuation that splits a phrase - , ; : ? ! brackets, a full stop + space, a spaced dash -
+        ("tracking, monitor", "Shakes: Why They Happen") unless Jev confirmed the whole phrase is
+        one name in that paragraph (punct_ok, from judge_punctuation); never an unbalanced bracket
       - never ends on a small word ("AI visibility across"), never starts
         with a preposition / joining word ("for content optimization")
       - not made only of filler ("both")
       - an ordinary one-word anchor ("refresh", "Track", "citation") needs a
         surer Jev fit (TERM_ONE_WORD_KEEP); acronyms / names don't
     """
-    if any(ch in anchor for ch in ",;") and not punct_ok:
+    if unbalanced(anchor):
+        return False                     # "(Hint: Probably" - half a bracket is never a name
+    if needs_punct_check(anchor) and not punct_ok:
         return False
     words = WORD_RE.findall(anchor)
     if not words:
@@ -644,16 +647,28 @@ def anchor_ok(anchor: str, score: float, punct_ok: bool = False) -> bool:
 # Anchors with a comma: Jev decides
 # --------------------------------------------------------------------------
 PUNCT_KEEP = _f("TERM_PUNCT_KEEP", "0.70")
+_SPLITS = re.compile(r"[,;:?!()\[\]]|\.\s| [-–—] ")
+
+
+def needs_punct_check(anchor: str) -> bool:
+    """Punctuation inside the anchor that usually splits two phrases (Jev decides - judge_punctuation)."""
+    return bool(_SPLITS.search((anchor or "").strip().rstrip(".?!")))
+
+
+def unbalanced(anchor: str) -> bool:
+    a = anchor or ""
+    return a.count("(") != a.count(")") or a.count("[") != a.count("]") or a.count('"') % 2 == 1
 Q_PUNCT = ("In `paragraph`, is `phrase` one name for a single thing that `page` is about, so the whole "
-           "phrase - commas included - reads naturally as one link? Answer no if the comma joins words "
-           "from two separate items of a list or two separate thoughts.")
-PUNCT_TRUE = "One name or title, commas included (e.g. a product or guide called 'SEO, Content, and Ads')"
-PUNCT_FALSE = "The comma separates different items or ideas; as one link the phrase would read wrong"
+           "phrase - punctuation included - reads naturally as one link? Answer no if the comma, colon, "
+           "question mark or bracket joins words from two separate list items, sentences or thoughts.")
+PUNCT_TRUE = ("One name or title, punctuation included (e.g. a guide called 'SEO, Content, and Ads' or "
+              "'Robotic process automation (RPA)')")
+PUNCT_FALSE = "The punctuation separates different items or ideas; as one link the phrase would read wrong"
 
 
 def judge_punctuation(jev, items: List[Tuple[str, str, object]], stage: str = "terms") -> List[float]:
     """
-    items: (paragraph text, anchor, target page). Only for anchors containing ',' or ';' - the one
+    items: (paragraph text, anchor, target page). Only for anchors with punctuation inside - the one
     case the plain anchor rules can't settle: "tracking, monitoring" straddling a list is wrong,
     "Frase for SEO, Marketing, and Tech" is a name. One Jev yes/no each (cached like every answer).
     Returns the yes-score per item (0-1); PUNCT_KEEP and above counts as one name.

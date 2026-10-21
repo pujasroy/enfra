@@ -341,7 +341,7 @@ def refresh_internal_links(
                              "link(s) it would have written were skipped; phrase links are unaffected.")
         # MiniMax anchors with a comma: Jev decides whether the phrase is one name in that paragraph
         punct_ok = set()
-        commas = [p for p in llm_proposals if any(c in (p.generated_text or p.new_anchor_text or "") for c in ",;")
+        commas = [p for p in llm_proposals if term_linker.needs_punct_check(p.generated_text or p.new_anchor_text or "")
                   and term_linker.anchor_ok(p.generated_text or p.new_anchor_text or "", 1.0, punct_ok=True)
                   and inv.get(p.target_post_id) is not None]
         if commas:
@@ -362,7 +362,7 @@ def refresh_internal_links(
                                         "editors link short terms, not clauses."))
             elif not term_linker.anchor_ok(p.generated_text or p.new_anchor_text or "", 1.0, id(p) in punct_ok):
                 pre_rejected.append((p, f"Anchor {(p.generated_text or p.new_anchor_text)!r} breaks the anchor rules "
-                                        "(a comma Jev didn't confirm as one name, or starts / ends on a small word, or filler only)."))
+                                        "(punctuation Jev didn't confirm as one name, an unbalanced bracket, a small word at either end, or filler only)."))
             elif replaced > MAX_REWORD_WORDS:
                 pre_rejected.append((p, f"Rewording would replace {replaced} words (max {MAX_REWORD_WORDS}) - "
                                         "only a short phrase may be reworded, never a sentence."))

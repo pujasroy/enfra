@@ -121,12 +121,20 @@ def _sitemap_urls(sitemap: str, depth=0) -> List[str]:
 # Parts of an article page that are not the editor's writing: their links are
 # site furniture (nav, related-post widgets, share bars), not editorial choices.
 _NOISE = re.compile(r"related|share|social|newsletter|subscribe|author|comment|breadcrumb|"
-                    r"table-of-contents|\btoc\b|sidebar|promo|signup|sign-up|footer|cookie", re.I)
+                    r"table-of-contents|\btoc\b|sidebar|promo|signup|sign-up|footer|cookie|"
+                    # "Previous post / Next post" links between posts (WordPress, Elementor, Divi, Astra...)
+                    r"post-nav|post_nav|postnav|nav-links|nav-previous|nav-next|navigation|pagination|"
+                    r"prev-next|previous-post|next-post|adjacent-post", re.I)
+# a short block that starts "Previous ..." / "Next ..." and links to another post
+_PREV_NEXT = re.compile(r"^\s*(previous|prev|next|older|newer)\b(\s+(post|article|story|entry))?\s*[:»«›‹→←-]?", re.I)
+# ... or the block is only that label next to the link ("Previous" + <a>Post title</a>)
+_PREV_NEXT_LABEL = re.compile(r"^\s*(previous|prev|next|older|newer)(\s+(post|article|story|entry))?\s*[:»«›‹→←-]?\s*$", re.I)
 
 
 # where CMSs put the post body: WordPress, Webflow (.w-richtext), Ghost, HubSpot, schema.org
 _BODY_CANDIDATES = ("article, main, [itemprop=articleBody], .entry-content, .post-content, .article-content, "
-                    ".w-richtext, .rich-text, .blog-content, .post-body, .gh-content, .hs_cos_wrapper_type_rich_text")
+                    ".w-richtext, .rich-text, .blog-content, .post-body, .gh-content, .hs_cos_wrapper_type_rich_text, "
+                    ".elementor-widget-theme-post-content, .et_pb_post_content, .wp-block-post-content")
 
 
 def _p_text(t) -> int:
@@ -181,7 +189,24 @@ def _strip_furniture(body) -> None:
             continue
         if a.find(["h1", "h2", "h3", "h4", "h5", "h6"]):
             a.decompose()
-    # 3. CTA boxes: a short block with a heading and a sign-up / trial / demo button
+    # 3. "Previous post / Next post" links: rel=prev/next, or a short link block starting "Previous..."
+    for a in list(body.find_all("a")):
+        if getattr(a, "decomposed", False) or a.attrs is None:
+            continue
+        rel = " ".join(a.get("rel") or []).lower()
+        block = a
+        while block.parent is not None and block.parent is not body and block.parent.name in (
+                "span", "div", "p", "li", "strong", "em", "b"):
+            if len(block.parent.get_text(" ", strip=True).split()) > 30:
+                break
+            block = block.parent
+        label = block.get_text(" ", strip=True)
+        own = a.get_text(" ", strip=True)
+        rest = label.replace(own, "", 1).strip()          # the block's text besides the link itself
+        is_nav = _PREV_NEXT.match(own) or (rest and _PREV_NEXT_LABEL.match(rest))
+        if "prev" in rel or "next" in rel or (len(label.split()) <= 30 and is_nav):
+            block.decompose()
+    # 4. CTA boxes: a short block with a heading and a sign-up / trial / demo button
     for box in list(body.find_all(["div", "section", "aside"])):
         if getattr(box, "decomposed", False) or box.attrs is None:
             continue

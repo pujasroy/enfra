@@ -173,5 +173,44 @@ class CommaAnchorTest(unittest.TestCase):
         self.assertFalse(tl.anchor_ok("tracking, monitoring across", 0.9, punct_ok=True), "still can't end on 'across'")
 
 
+
+class PunctuationAnchorTest(unittest.TestCase):
+    """The Vivitrol post: prev/next nav glued titles into the text, and 'Shakes: Why They Happen' /
+    'Carry Narcan? (Hint: Probably' got linked as half-titles."""
+
+    def test_punctuated_anchors(self):
+        import term_linker as tl
+        assert tl.unbalanced("Carry Narcan? (Hint: Probably")
+        assert not tl.anchor_ok("Carry Narcan? (Hint: Probably", 0.9, punct_ok=True)   # never, even if Jev says yes
+        assert not tl.anchor_ok("Shakes: Why They Happen", 0.9)                       # colon needs Jev
+        assert tl.anchor_ok("Shakes: Why They Happen", 0.9, punct_ok=True)
+        assert tl.anchor_ok("Node.js tutorial", 0.9)                                  # a dot inside a word is fine
+        assert not tl.needs_punct_check("content refresh guide.")                     # trailing stop ignored
+        import site_pages
+        html = ('<article><p>Opioid withdrawal can start within hours.</p>'
+                '<div class="post-navigation"><a href="/a">Opioid Shakes: Why They Happen</a>'
+                '<a href="/b">Should You Carry Narcan? (Hint: Probably Yes)</a></div>'
+                '<p>Next, talk to your doctor.</p>'
+                '<div><span>Previous post</span> <a href="/c">Older thing</a></div></article>')
+        from bs4 import BeautifulSoup
+        body = site_pages.article_body(BeautifulSoup(html, "html.parser"))
+        text = str(body)
+        assert "Shakes" not in text and "Narcan" not in text and "Older thing" not in text
+        assert "Next, talk to your doctor" in text
+
+    def test_elementor_post_content_is_the_body(self):
+        """Elementor sites have no <article>/<main>: without this the whole <body> was read."""
+        import site_pages
+        from bs4 import BeautifulSoup
+        para = "<p>" + "Vivitrol blocks opioid receptors for about a month. " * 12 + "</p>"
+        html = ('<body><header><a href="/">Skip to content</a> Check Insurance</header>'
+                '<div class="post_content"><div class="elementor-widget-theme-post-content">' + para + para +
+                '</div><div class="sidebar"><p>Partial Hospitalization Program</p></div></div>'
+                '<div class="elementor-post-navigation"><a rel="prev" href="/x">Alcohol Shakes: Why They Happen</a></div></body>')
+        text = site_pages.article_body(BeautifulSoup(html, "html.parser")).get_text(" ", strip=True)
+        self.assertTrue(text.startswith("Vivitrol blocks"))
+        for junk in ("Skip to content", "Partial Hospitalization", "Shakes"):
+            self.assertNotIn(junk, text)
+
 if __name__ == "__main__":
     unittest.main()
