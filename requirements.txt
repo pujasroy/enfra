@@ -1,12 +1,9 @@
-beautifulsoup4
-pydantic
-requests
-numpy
-openai
-typesafe-sdk
-fastapi
-uvicorn
-# only for the older MiniLM-based scripts (candidates.py, eval_jev_zapier.py, fine-tuning):
-sentence-transformers
-google-genai
-groq
+# Everything the engine, the web apps and the test tools need.
+# (webapp/requirements.txt is the same list - the Docker build installs that one.)
+fastapi>=0.110
+uvicorn[standard]>=0.29
+beautifulsoup4>=4.12
+requests>=2.31
+pydantic>=2.6
+openai>=1.30          # MiniMax's API is OpenAI-compatible
+typesafe-sdk>=0.7.5   # Jev

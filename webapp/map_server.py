@@ -1,12 +1,16 @@
 """
-webapp/map_server.py - the topic-map app on its own: enter any website, get its topical
-map, score any of its pages. No paste-HTML screen, no link refresh.
+webapp/map_server.py - the topic-map app on its own (what's deployed on Render).
+=================================================================================
+
+Enter any website, get its topical map, score any of its pages. No paste-HTML screen,
+no link refresh. The /api/maps routes come from topic_maps.py (make_router) and the
+shared helpers (password check, sitemap finder) from webapp/server.py. The static page
+lives in map_web/ (deployed on Netlify, which forwards /api/* here).
 
 Run locally (from the repo root):
-    uvicorn webapp.map_server:app --port 8001
-    open http://localhost:8001
+    uvicorn webapp.map_server:app --port 8001     # then open http://localhost:8001
 
-Environment: the same as webapp/server.py (TYPESAFE_API_KEY, MINIMAX_API_KEY, APP_PASSWORD,
+Environment: same as webapp/server.py (TYPESAFE_API_KEY, MINIMAX_API_KEY, APP_PASSWORD,
 MAPS_DIR, MAX_PAGES_TO_FETCH, MAP_MAX_PAGES, DEMO_MOCK).
 """
 from __future__ import annotations

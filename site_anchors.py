@@ -1,20 +1,22 @@
 """
-site_anchors.py
-===============
-How does THIS site already link? Every internal link in the site's existing
-posts is an (anchor text -> page) example written by the site's own
-editors. term_linker.py treats these as the strongest terms there are.
+site_anchors.py - how the site's own editors already link (anchor text -> page).
+=================================================================================
 
-Built ONCE per site (and re-run whenever you like). It reads post content
-to find links, but stores only the links themselves - (source post id,
-anchor text, target URL) - never the content.
+WHERE IT SITS
+  term_linker.py treats these as the strongest terms there are. pipeline.py loads
+  them per refresh, leaving out links FROM the post being refreshed (so it can't copy
+  its own links, and a test case can't leak its answer key).
 
-    python3 site_anchors.py --wp http://127.0.0.1:8000        # a WordPress site (local or real)
-    python3 site_anchors.py --seed tests/<case>/seed.json     # a test case's seed file
+HOW IT WORKS
+  Built once per site: read every post, keep only its internal links as
+  (source post id, anchor text, target URL). Content itself is never stored.
 
-At refresh time, links FROM the post being refreshed are excluded, so the
-post can't simply copy its own existing links (and a test case can't leak
-its answer key).
+    python3 site_anchors.py --wp http://127.0.0.1:8000      # a WordPress site
+    python3 site_anchors.py --seed tests/<case>/seed.json   # a test case
+
+MAIN FUNCTIONS
+  build_from_wp / build_from_seed   build and save      load(site_key, exclude_source)
+  extract(posts, known_urls)        the links themselves
 """
 from __future__ import annotations
 

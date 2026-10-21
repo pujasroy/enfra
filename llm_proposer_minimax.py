@@ -1,101 +1,208 @@
 """
-llm_proposer_minimax.py
-=========================
-A third proposer, same pattern as llm_proposer_groq.py, wired to MiniMax's
-API instead of Groq's or Gemini's - a drop-in swap for pipeline.py (same
-propose_edits_for_nodes_batch call shape and return type).
+llm_proposer_minimax.py - MiniMax writes the anchor text for fallback links.
+==============================================================================
 
-WHY THIS EXISTS: Groq's free tier shares one quota pool per model across
-EVERYTHING using that model - this project's page_summarizer.py and the
-actual interlinking proposal calls both hit the same GROQ_MODEL, so they
-compound and exhaust the daily cap fast (observed directly: a real run hit
-a ~1700-second Retry-After wait mid-run). MiniMax is a PAID API with no
-free-tier daily cap to exhaust - the tradeoff is real (small) per-call
-cost instead of being rate-limited into a half-hour wait.
+WHERE IT SITS
+    pipeline.py -> jev_linker.select_targets() picks WHICH page each paragraph links
+    to. For word links (term_linker) the anchor is the matching phrase itself, so no
+    language model is needed. For fallback links (a paragraph Jev is sure about but
+    whose text names the page only loosely) MiniMax writes the anchor: it is given the
+    paragraph and the one page Jev chose, and proposes an edit.
 
-MiniMax's chat completions API is OpenAI-compatible (same request/response
-shape as openai's own SDK), so this uses the `openai` package pointed at
-MiniMax's base_url instead of a MiniMax-specific SDK - one less dependency
-to add, and the exact same exception types (RateLimitError,
-APIConnectionError, APIStatusError) that llm_proposer_groq.py already
-knows how to retry against.
+WHAT IT RETURNS
+    LinkProposal objects (models.py): which operation (INJECTION = link existing
+    words verbatim; GENERATED_INJECTION = reword 2-6 words into a short anchor, always
+    flagged for review), the anchor text, the target page id. validator.py then checks
+    every proposal against the real HTML before anything is applied.
 
-WHAT'S SHARED vs. WHAT'S NEW (same split as llm_proposer_groq.py):
-  - BATCH_SYSTEM_PROMPT and build_batch_user_prompt come from
-    llm_proposer_gemini.py, unchanged - there's nothing provider-specific
-    in the prompt text itself.
-  - _SCHEMA_INSTRUCTIONS (the exact JSON shape spelled out in the system
-    prompt) is imported from llm_proposer_groq.py rather than duplicated -
-    it's provider-agnostic instruction text, not Groq-specific, and
-    keeping one copy means a future schema tweak doesn't need to be made
-    twice.
-  - The client, retry/fallback logic, and the actual API call are new,
-    using the `openai` package against MiniMax's endpoint.
+HOW A CALL WORKS
+    1. Each paragraph is looked up in a disk cache first (llm_proposal_cache.json),
+       keyed by model + prompt version + the paragraph's text + its candidate pages.
+       A repeat question costs nothing.
+    2. The rest are packed into as few requests as fit MAX_PROMPT_TOKENS (one request
+       sees many paragraphs, so it can avoid giving one page to two of them).
+    3. MiniMax's answer is parsed defensively: its <think>...</think> reasoning is
+       stripped, the JSON object is cut out of any surrounding text, and every entry
+       is validated against the LinkProposal schema.
+    4. Rate limits and server errors are retried with back-off; other errors are raised.
 
-STRUCTURED OUTPUT: MiniMax's docs don't clearly document a response_format
-parameter the way Groq's do. This tries response_format={"type":
-"json_object"} first (harmless if MiniMax ignores it, since the system
-prompt already spells out the exact required shape); if MiniMax rejects
-the parameter itself as unrecognized (a 400), it retries the SAME request
-once without response_format, relying purely on the prompt instructions.
-Every response is still re-validated against the real LinkProposal pydantic
-schema (models.py) after parsing, same enforcement point as every other
-proposer - a malformed entry raises here, not downstream.
+MiniMax's API is OpenAI-compatible, so this uses the `openai` package with MiniMax's
+base URL. Needs MINIMAX_API_KEY. topic_maps.py also uses this module's client to name
+a site's topics.
 
-TOKEN BUDGET: unlike Groq's free tier (hard 8,000 TPM cap that forced
-splitting large posts into many small requests - see
-_MAX_PROMPT_TOKENS_PER_REQUEST's comment in llm_proposer_groq.py), MiniMax
-is a paid API with no equivalent documented per-request ceiling anywhere
-near that small. MINIMAX_MAX_PROMPT_TOKENS_PER_REQUEST defaults to 100,000
-here mainly as a sane ceiling against one single gigantic request, not
-because MiniMax is expected to reject anything smaller - in practice this
-means most posts fit in ONE request instead of Groq's many small ones,
-which also means the ~21-page candidate list (repeated in full in every
-request, since each call is stateless) gets sent far fewer times - a real
-cost saving on top of avoiding Groq's rate limits.
-
-Requires: pip install openai
-Requires: the MINIMAX_API_KEY environment variable (get one from your
-MiniMax account/console) - NOT hardcoded here.
-
-Run (after pipeline.py's import is switched to this module):
-    export MINIMAX_API_KEY=your-key-here
-    python3 run_live_demo.py 12 --report demo_report_minimax.html
+Settings: MINIMAX_MODEL (MiniMax-M3; M2.7 was retired by MiniMax in Oct 2026), MINIMAX_MAX_PROMPT_TOKENS_PER_REQUEST (20,000),
+MINIMAX_MAX_OUTPUT_TOKENS (28,000 - MiniMax is a reasoning model, so the output budget
+must cover its thinking as well as the answer).
 """
-
 from __future__ import annotations
+
+import hashlib
 import json
 import os
 import random
 import re
 import time
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
-from openai import (
-    OpenAI,
-    APIConnectionError,
-    APIStatusError,
-    RateLimitError,
-)
+from openai import APIConnectionError, APIStatusError, OpenAI, RateLimitError
 
-from llm_proposer_gemini import BATCH_SYSTEM_PROMPT, build_batch_user_prompt
-from llm_proposer_groq import _SCHEMA_INSTRUCTIONS
 from models import Candidate, LinkableNode, LinkProposal
-import llm_proposal_cache
 
 MINIMAX_BASE_URL = "https://api.minimax.io/v1"
+MINIMAX_MODEL = os.environ.get("MINIMAX_MODEL", "MiniMax-M3")
+_MAX_PROMPT_TOKENS_PER_REQUEST = int(os.environ.get("MINIMAX_MAX_PROMPT_TOKENS_PER_REQUEST", "20000"))
+_MAX_OUTPUT_TOKENS = int(os.environ.get("MINIMAX_MAX_OUTPUT_TOKENS", "28000"))
+_MAX_ATTEMPTS = 5                 # connection / server errors
+_BASE_BACKOFF_SECONDS = 3
+_MAX_RATE_LIMIT_ATTEMPTS = 3
+_RATE_LIMIT_RETRY_SECONDS = 20
+CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "llm_proposal_cache.json")
+# Bump when the prompt changes, so answers to an older prompt aren't reused from the cache.
+_PROMPT_VERSION = "anchor-style-v2-rewording"
 
-# M2.7, not the newer M3.1-Flash-Preview: M2.7 is the cheapest paid tier
-# ($0.30/1M input, $1.20/1M output as of this writing) and plenty capable
-# for this task (picking from a short candidate list, not open-ended
-# reasoning) - override with `export MINIMAX_MODEL=...` if a different
-# model is preferred.
-MINIMAX_MODEL = os.environ.get("MINIMAX_MODEL", "MiniMax-M2.7")
 
-# Anchor-style rules added after scoring runs against a real editor's links
-# (score_against_gold.py): long invented anchors and edits to links that
-# don't exist were the main failure modes. MiniMax is now only a fallback
-# for paragraphs where Jev is very sure about a page but no term matched.
+# ==========================================================================
+# The prompt
+# ==========================================================================
+BATCH_SYSTEM_PROMPT = """You are an internal-linking assistant for a WordPress blog.
+You will be given MULTIPLE nodes at once, each one a separate paragraph/
+list-item/heading from the same post, clearly separated by a
+"--- NODE <id> ---" header.
+
+Each node block's TEXT and EXISTING LINKS are the ONLY things you are
+allowed to edit for that node - an edit's node_id, new_anchor_text,
+existing_anchor_text, existing_href, and existing_plain_text must all come
+from THAT node's own TEXT/EXISTING LINKS, never from another node's block.
+
+Some node blocks also include a CONTEXT section - the plain text of the
+paragraph(s) immediately before and/or after this node in the actual post.
+CONTEXT is background ONLY, to help you judge whether a link truly fits
+here (e.g. whether the surrounding discussion is still about the same
+topic as an existing link's target, or whether a candidate page is
+actually relevant to what this whole section is about, not just this one
+sentence in isolation). NEVER source new_anchor_text, existing_anchor_text,
+or existing_plain_text from CONTEXT text - those must always be verbatim
+substrings of that node's own TEXT. CONTEXT exists to inform your judgment
+about THIS node's own edit, not to hand you extra text to edit.
+
+The candidate pages (the real pages you may link to) may appear in one of
+two layouts, depending on the request: either ONE shared "CANDIDATE
+PAGES" list before all the node blocks (meaning that exact same list of
+pages applies to every node below it), or a separate "CANDIDATE PAGES FOR
+THIS NODE" list inside each individual node's own block. Either way, the
+rule is the same: only ever pick a target_post_id that appears in a
+candidate list actually shown to you. Each candidate page is shown with
+its title AND a short excerpt of what it CURRENTLY actually says - use
+the excerpt, not just the title, to judge real topical fit: a page's
+title can be stale or generic (a page titled "SEO Tools" may have been
+rewritten since and now be about something else entirely), so the excerpt
+is the more reliable signal of what a reader would actually find there.
+This also applies to an EXISTING link already in a node: if that
+node's own EXISTING LINKS entry names a target whose current excerpt no
+longer matches the surrounding text (see CONTEXT above), treat it the same
+as any other stale link worth fixing with STRING_REPLACE/URL_REPLACE/
+URL_STRING_REPLACE - don't assume an existing link is still a good fit
+just because it's already there.
+
+For each node, you may propose AT MOST ONE link edit, chosen from these six
+operations: URL_REPLACE, STRING_REPLACE, URL_STRING_REPLACE, INJECTION,
+GENERATED_REPLACE, GENERATED_INJECTION.
+
+The first four are VERBATIM operations: the anchor text must already exist,
+word for word, in the node's own text. The last two are GENERATED
+operations: the FINAL displayed anchor is short new wording you write
+yourself, for when no existing phrase in the node's text works as-is for
+the best candidate - e.g. the node's wording is about an older, less
+specific topic, and the most relevant candidate is a newer or more
+specific page the node's exact words never quite name.
+
+IMPORTANT: a GENERATED operation is NOT for inserting a link with no
+connection to the node's actual text. It is a SMALL rewording of text that
+is ALREADY there and ALREADY at least somewhat related - never a full
+rewrite, and never used when a node has no real overlap with any
+candidate at all. If nothing in a node's text has any real connection to
+a relevant candidate, propose nothing for that node, exactly as you would
+today.
+
+STRONGLY PREFER a verbatim operation whenever any existing phrase in the
+node's text can reasonably serve as the anchor. Only use a GENERATED
+operation when you have checked and no existing phrase works AS WRITTEN,
+but a real, related phrase in the node's text is still there to build
+from.
+
+Hard rules (apply separately, per node):
+  - You may ONLY pick target_post_id values that appear in a candidate
+    list that applies to that node (the shared list above all nodes, if
+    that's the layout you were given, or that node's own list otherwise).
+    Never invent an id or url.
+  - For URL_REPLACE, STRING_REPLACE, URL_STRING_REPLACE, INJECTION:
+    new_anchor_text MUST be an exact, verbatim substring of THAT NODE'S
+    text. Do not paraphrase, translate, or summarize it.
+  - For GENERATED_REPLACE, GENERATED_INJECTION: write your new anchor into
+    generated_text - a short, natural phrase (1-8 words), in the same
+    voice/tone as the surrounding text. Also copy that same text into
+    new_anchor_text (the field is always required by the schema, but for
+    these two operations only generated_text is actually used).
+  - existing_anchor_text and existing_href MUST exactly match one of the
+    existing links given for that node, for URL_REPLACE, STRING_REPLACE,
+    URL_STRING_REPLACE, and GENERATED_REPLACE (all four require replacing a
+    link that is really there). Leave both null for INJECTION and
+    GENERATED_INJECTION (neither has an existing link to point at).
+  - For GENERATED_INJECTION ONLY: set existing_plain_text to a real,
+    verbatim phrase from that node's text that is NOT already part of a
+    link - this is the real text your generated_text is replacing. It must
+    be an exact substring of the node's text, same rule as new_anchor_text
+    for the verbatim ops. Leave existing_plain_text null for every other
+    operation.
+  - If nothing in a node's candidate list is genuinely relevant, DO NOT
+    include an entry for that node at all - it is fine, and expected, for
+    your output to have fewer entries than there were nodes.
+  - Every entry you DO return must set node_id to the exact id from that
+    node's own "--- NODE <id> ---" header.
+  - Respond ONLY as a JSON array of proposals in the schema you are given.
+    Do not output HTML, markdown, or any prose outside the array.
+
+CROSS-NODE RULE (apply across ALL nodes in this request together, not per
+node in isolation): if more than one node below could reasonably link to
+the SAME target_post_id, do NOT propose that target for all of them.
+Compare the nodes competing for it and propose it for ONLY the single node
+where it is the best, most natural fit (the strongest topical match, the
+most natural anchor phrase, the most central mention of that
+topic/entity) - leave it out of every other node's entry entirely, even if
+those other nodes also have a reasonable, weaker connection. A page should
+normally be linked at most once across this whole request unless it is
+genuinely central to more than one distinct, well-separated part of the
+post. This is your judgment call to make - you can see every node's actual
+text here, which is a better position to decide from than a rule applied
+after the fact with no way to compare quality.
+"""
+
+SCHEMA_INSTRUCTIONS = """
+Respond with a single JSON OBJECT (not a bare array) of exactly this shape:
+{"proposals": [ <zero or more proposal objects, one per node you are editing> ]}
+
+Each proposal object must have exactly these fields:
+  - node_id: string (required) - the exact id from that node's own header
+  - operation: string (required) - one of "URL_REPLACE", "STRING_REPLACE",
+    "URL_STRING_REPLACE", "INJECTION", "GENERATED_REPLACE",
+    "GENERATED_INJECTION"
+  - existing_anchor_text: string or null
+  - existing_href: string or null
+  - existing_plain_text: string or null
+  - new_anchor_text: string (required, even for GENERATED_* operations -
+    see the rules above for what to put there)
+  - generated_text: string or null
+  - target_post_id: integer (required) - must be one of the target_post_id
+    values shown in a candidate list you were actually given
+  - reason: string or null - a short note on why this edit makes sense
+
+If a node has nothing worth linking, simply omit an entry for it - do not
+include a null or empty placeholder entry. Output ONLY the JSON object,
+no markdown code fences, no prose before or after it.
+"""
+
+# Added after scoring runs against real editors' links: long invented anchors and
+# edits to links that don't exist were the main failure modes.
 ANCHOR_STYLE_RULES = """
 
 ANCHOR STYLE (strict - these override anything above):
@@ -118,72 +225,102 @@ ANCHOR STYLE (strict - these override anything above):
   - If the node doesn't genuinely talk about what the target page is about,
     propose nothing for that node.
 """
-_MINIMAX_SYSTEM_PROMPT = BATCH_SYSTEM_PROMPT + _SCHEMA_INSTRUCTIONS + ANCHOR_STYLE_RULES
-# Bump when the prompt changes so cached proposals from an older prompt are
-# not reused (llm_proposal_cache keys on this, not on the prompt text).
-_PROMPT_VERSION = "anchor-style-v2-rewording"
+SYSTEM_PROMPT = BATCH_SYSTEM_PROMPT + SCHEMA_INSTRUCTIONS + ANCHOR_STYLE_RULES
 
-_MAX_ATTEMPTS = 5
-_BASE_BACKOFF_SECONDS = 3
-_MAX_RATE_LIMIT_ATTEMPTS = 3
-_RATE_LIMIT_RETRY_SECONDS = 20
+_CONTEXT_CHARS = 400   # surrounding-paragraph text per neighbour, so context doesn't balloon the prompt
 
-# Originally 100,000, then lowered to 12,000 after a real run proved the
-# actual bottleneck is the OUTPUT side, not input: sending all 148 of a
-# real post's nodes in ONE request asks the model to produce ~148 proposal
-# objects' worth of JSON in a single response, and that response came back
-# with EMPTY content - the model either hit its own output-token ceiling
-# mid-generation (most likely, since MiniMax-M2.7 can spend a chunk of its
-# budget on internal reasoning before ever emitting the visible answer) or
-# otherwise failed to complete the full structured object.
-#
-# RAISED to 20,000 (2026-10): at 12,000, a real post was splitting into
-# 4-8 separate batches - meaning cross-node context (see
-# llm_proposer_gemini.py's CROSS-NODE RULE, added the same day) couldn't
-# help when two nodes competing for the same target landed in DIFFERENT
-# batches, since each batch is a stateless, independent call. Fewer,
-# larger batches mean more node-pairs actually get compared by the model
-# in the same request. This is raised together with _MAX_OUTPUT_TOKENS
-# below (not in isolation) specifically to avoid reintroducing the
-# empty-content failure this comment used to describe - if you see that
-# error again, lower this back down first, since it directly controls how
-# much the model has to produce per response. Override with
-# `export MINIMAX_MAX_PROMPT_TOKENS_PER_REQUEST=...` either direction.
-_MAX_PROMPT_TOKENS_PER_REQUEST = int(
-    os.environ.get("MINIMAX_MAX_PROMPT_TOKENS_PER_REQUEST", "20000")
-)
 
-# Explicit output-token ceiling for the completion itself, separate from
-# the INPUT budget above. Previously left unset, which meant relying on
-# MiniMax's own default - whatever that default is, it wasn't enough to
-# finish a 148-node response (see this file's empty-content handling in
-# _call_minimax_for_batch).
-#
-# Raised 8,000 -> 16,000 after a second real failure: MiniMax-M2.7 is a
-# REASONING model that emits its chain-of-thought as ordinary visible
-# content (wrapped in <think>...</think>) before the real JSON answer - so
-# the output budget has to cover the reasoning text PLUS the actual
-# proposals, not just the proposals alone. A 33-node batch's reasoning
-# alone was long enough that the combined response (reasoning + JSON)
-# needed more than 8,000 tokens to complete; the symptom wasn't empty
-# content that time; it was a response that LOOKED present but was really
-# just unfinished/malformed because either the reasoning or the JSON got
-# cut off mid-stream.
-#
-# RAISED AGAIN 16,000 -> 28,000 (2026-10), to match
-# _MAX_PROMPT_TOKENS_PER_REQUEST going 12,000 -> 20,000 above - a bigger
-# batch means more nodes' worth of both reasoning and JSON to fit in one
-# response, so the output ceiling has to grow roughly in step with the
-# input one, not stay fixed while input grows. If you see the empty-
-# content or cut-off-<think> error again after this change, that's the
-# signal this pairing still isn't generous enough for your real post
-# sizes - lower MINIMAX_MAX_PROMPT_TOKENS_PER_REQUEST first (smaller
-# batches = shorter reasoning + shorter answers), since the actual limit
-# that matters here is MiniMax's own account-level output cap, not a
-# number this file can know in advance. Override with
-# `export MINIMAX_MAX_OUTPUT_TOKENS=...` either direction.
-_MAX_OUTPUT_TOKENS = int(os.environ.get("MINIMAX_MAX_OUTPUT_TOKENS", "28000"))
+def build_batch_user_prompt(nodes_and_candidates: List[Tuple[LinkableNode, List[Candidate]]],
+                            all_nodes_in_order: Optional[List[LinkableNode]] = None) -> str:
+    """
+    One prompt for several paragraphs ("nodes"). Each node block has its TEXT, its
+    EXISTING LINKS (resolved to the target's current title when the target is a
+    candidate), optionally a CONTEXT of the paragraphs before and after it
+    (all_nodes_in_order), and its candidate pages. When every node shares one
+    candidate list, the list is printed once at the top instead of under every node.
+    """
+    lines: List[str] = []
+    keys = {tuple(sorted((c.target_post_id, c.title, c.url) for c in cands)) for _, cands in nodes_and_candidates}
+    shared = nodes_and_candidates[0][1] if len(keys) == 1 and nodes_and_candidates else None
 
+    def fmt(c: Candidate) -> str:
+        excerpt = f' excerpt="{c.excerpt}"' if c.excerpt else ""
+        return f'  - target_post_id={c.target_post_id} title="{c.title}"{excerpt}'
+
+    if shared is not None:
+        lines.append("CANDIDATE PAGES (same list applies to every node below - pick target_post_id from here only):")
+        lines += [fmt(c) for c in shared]
+        lines.append("")
+    position = {n.node_id: i for i, n in enumerate(all_nodes_in_order)} if all_nodes_in_order is not None else {}
+
+    for node, cands in nodes_and_candidates:
+        lines.append(f"--- NODE {node.node_id} ---")
+        if node.node_id in position:
+            i = position[node.node_id]
+            ctx = []
+            if i > 0 and all_nodes_in_order[i - 1].text.strip():
+                ctx.append(f'PRECEDING: "{all_nodes_in_order[i - 1].text.strip()[:_CONTEXT_CHARS]}"')
+            if i < len(all_nodes_in_order) - 1 and all_nodes_in_order[i + 1].text.strip():
+                ctx.append(f'FOLLOWING: "{all_nodes_in_order[i + 1].text.strip()[:_CONTEXT_CHARS]}"')
+            if ctx:
+                lines.append("CONTEXT (surrounding paragraphs - background only, never a source of anchor text):")
+                lines += [f"  {c}" for c in ctx]
+        lines.append(f'TEXT: "{node.text}"')
+        by_url: Dict[str, Candidate] = {c.url: c for c in (shared if shared is not None else cands)}
+        if node.existing_links:
+            lines.append("EXISTING LINKS IN THIS TEXT:")
+            for link in node.existing_links:
+                target = by_url.get(link.href)
+                if target is not None:
+                    excerpt = f' current_excerpt="{target.excerpt}"' if target.excerpt else ""
+                    lines.append(f'  - anchor_text="{link.anchor_text}" href="{link.href}" '
+                                 f'current_title="{target.title}"{excerpt}')
+                else:
+                    lines.append(f'  - anchor_text="{link.anchor_text}" href="{link.href}"')
+        else:
+            lines.append("EXISTING LINKS IN THIS TEXT: none")
+        if shared is None:
+            lines.append("CANDIDATE PAGES FOR THIS NODE (pick target_post_id from here only):")
+            lines += [fmt(c) for c in cands]
+        lines.append("")
+    return "\n".join(lines)
+
+
+# ==========================================================================
+# The answer cache (exact-match: a changed paragraph or candidate list is a miss)
+# ==========================================================================
+_cache: Optional[Dict[str, List[dict]]] = None
+
+
+def _cache_key(node: LinkableNode, candidates: List[Candidate]) -> str:
+    payload = json.dumps({"model": f"{MINIMAX_MODEL}|{_PROMPT_VERSION}", "node_text": node.text,
+                          "existing_links": [(l.anchor_text, l.href) for l in node.existing_links],
+                          "candidates": sorted((c.target_post_id, c.title, c.url, c.excerpt) for c in candidates)},
+                         sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _cache_get(key: str) -> Optional[List[LinkProposal]]:
+    global _cache
+    if _cache is None:
+        _cache = {}
+        if os.path.exists(CACHE_PATH):
+            with open(CACHE_PATH, encoding="utf-8") as fh:
+                _cache = json.load(fh)
+    entry = _cache.get(key)
+    return None if entry is None else [LinkProposal.model_validate(item) for item in entry]
+
+
+def _cache_put(key: str, proposals: List[LinkProposal]) -> None:
+    _cache_get(key)                      # make sure the cache is loaded
+    _cache[key] = [p.model_dump() for p in proposals]
+    with open(CACHE_PATH, "w", encoding="utf-8") as fh:
+        json.dump(_cache, fh, indent=2)
+
+
+# ==========================================================================
+# Calling MiniMax
+# ==========================================================================
 _client: Optional[OpenAI] = None
 
 
@@ -192,311 +329,128 @@ def _get_client() -> OpenAI:
     if _client is None:
         api_key = os.environ.get("MINIMAX_API_KEY")
         if not api_key:
-            raise RuntimeError(
-                "MINIMAX_API_KEY is not set. Export it first:\n"
-                "  export MINIMAX_API_KEY=your-key-here"
-            )
+            raise RuntimeError("MINIMAX_API_KEY is not set (put it in .env or the environment).")
         _client = OpenAI(api_key=api_key, base_url=MINIMAX_BASE_URL, timeout=120.0)
     return _client
 
 
-def _retry_after_seconds(e: RateLimitError, default: float) -> float:
-    try:
-        header_value = e.response.headers.get("retry-after")
-        if header_value is not None:
-            return float(header_value)
-    except Exception:
-        pass
-    return default
-
-
 def _call_with_retry(user_prompt: str, system_prompt: str):
     """
-    Retries against MiniMax's transient failure modes, same shape as
-    llm_proposer_groq.py's version (rate limit -> wait and retry; 5xx ->
-    exponential backoff; anything else -> raise immediately, since a bad
-    key or malformed request will never succeed no matter how many times
-    it's retried).
-
-    Tries WITH response_format={"type": "json_object"} first; if MiniMax
-    itself rejects that specific parameter as unrecognized (visible as a
-    400 whose message complains about the parameter, not the prompt
-    content), retries once without it - the system prompt's own
-    _SCHEMA_INSTRUCTIONS are the real enforcement either way.
+    One chat completion. Rate limit (429): wait (Retry-After) and retry. Connection or
+    5xx error: exponential back-off. Any other 4xx: raise - retrying won't fix it. Asks
+    for JSON mode first and drops it once if MiniMax rejects the parameter (400).
     """
     client = _get_client()
-    use_json_object_mode = True
-    last_error = None
-    server_error_attempt = 0
-    rate_limit_attempt = 0
-
+    json_mode, server_errors, rate_limits = True, 0, 0
     while True:
         try:
-            kwargs = dict(
-                model=MINIMAX_MODEL,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                temperature=0.1,
-                max_tokens=_MAX_OUTPUT_TOKENS,
-            )
-            if use_json_object_mode:
+            kwargs = dict(model=MINIMAX_MODEL, temperature=0.1, max_tokens=_MAX_OUTPUT_TOKENS,
+                          messages=[{"role": "system", "content": system_prompt},
+                                    {"role": "user", "content": user_prompt}])
+            if json_mode:
                 kwargs["response_format"] = {"type": "json_object"}
             return client.chat.completions.create(**kwargs)
         except RateLimitError as e:
-            last_error = e
-            rate_limit_attempt += 1
-            if rate_limit_attempt >= _MAX_RATE_LIMIT_ATTEMPTS:
+            rate_limits += 1
+            if rate_limits >= _MAX_RATE_LIMIT_ATTEMPTS:
                 raise
-            wait_s = _retry_after_seconds(e, _RATE_LIMIT_RETRY_SECONDS)
-            print(f"  [minimax:{MINIMAX_MODEL}] rate limited (429) - waiting {wait_s:.0f}s "
-                  f"before retry {rate_limit_attempt}/{_MAX_RATE_LIMIT_ATTEMPTS}...")
-            time.sleep(wait_s)
-        except APIConnectionError as e:
-            last_error = e
-            server_error_attempt += 1
-            if server_error_attempt >= _MAX_ATTEMPTS:
-                raise
-            backoff = _BASE_BACKOFF_SECONDS * (2 ** (server_error_attempt - 1))
-            print(f"  [minimax:{MINIMAX_MODEL}] connection error - waiting {backoff:.0f}s "
-                  f"before retry {server_error_attempt}/{_MAX_ATTEMPTS}...")
-            time.sleep(backoff + random.uniform(0, 1))
-        except APIStatusError as e:
-            if e.status_code < 500:
-                if use_json_object_mode and e.status_code == 400:
-                    # Could be MiniMax rejecting response_format itself, or
-                    # a genuinely bad request - either way, dropping
-                    # response_format and relying on the prompt's own
-                    # schema instructions is a safe, cheap thing to try
-                    # exactly once before giving up for real.
-                    print(f"  [minimax:{MINIMAX_MODEL}] request with response_format=json_object "
-                          f"was rejected (400) - retrying once without it...")
-                    use_json_object_mode = False
+            try:
+                wait = float(e.response.headers.get("retry-after") or _RATE_LIMIT_RETRY_SECONDS)
+            except Exception:
+                wait = _RATE_LIMIT_RETRY_SECONDS
+            print(f"  [minimax] rate limited - waiting {wait:.0f}s (retry {rate_limits}/{_MAX_RATE_LIMIT_ATTEMPTS})")
+            time.sleep(wait)
+        except (APIConnectionError, APIStatusError) as e:
+            status = getattr(e, "status_code", None)
+            if status is not None and status < 500:
+                if json_mode and status == 400:
+                    print("  [minimax] JSON mode rejected (400) - retrying once without it")
+                    json_mode = False
                     continue
-                raise  # a non-5xx 4xx is never transient
-            last_error = e
-            server_error_attempt += 1
-            if server_error_attempt >= _MAX_ATTEMPTS:
                 raise
-            backoff = _BASE_BACKOFF_SECONDS * (2 ** (server_error_attempt - 1))
-            print(f"  [minimax:{MINIMAX_MODEL}] server error ({e.status_code}) - waiting {backoff:.0f}s "
-                  f"before retry {server_error_attempt}/{_MAX_ATTEMPTS}...")
-            time.sleep(backoff + random.uniform(0, 1))
-
-
-def _estimate_tokens(text: str) -> int:
-    """Same deliberately pessimistic char/3 estimate as llm_proposer_groq.py."""
-    return len(text) // 3
-
-
-def _split_into_batches(
-    nodes_and_candidates: List[Tuple[LinkableNode, List[Candidate]]],
-    all_nodes_in_order: Optional[List[LinkableNode]],
-) -> List[List[Tuple[LinkableNode, List[Candidate]]]]:
-    """Same greedy-fill splitting logic as llm_proposer_groq.py, against
-    this file's own (much larger) _MAX_PROMPT_TOKENS_PER_REQUEST - in
-    practice this means most posts fit in a single batch here."""
-    batches: List[List[Tuple[LinkableNode, List[Candidate]]]] = []
-    current: List[Tuple[LinkableNode, List[Candidate]]] = []
-    for item in nodes_and_candidates:
-        candidate_batch = current + [item]
-        estimated = _estimate_tokens(
-            build_batch_user_prompt(candidate_batch, all_nodes_in_order=all_nodes_in_order)
-        )
-        if estimated > _MAX_PROMPT_TOKENS_PER_REQUEST and current:
-            batches.append(current)
-            current = [item]
-        else:
-            current = candidate_batch
-    if current:
-        batches.append(current)
-    return batches
-
-
-def _call_minimax_for_batch(batch: List[Tuple[LinkableNode, List[Candidate]]], all_nodes_in_order):
-    """One real MiniMax call for one already-sized-to-fit batch of nodes."""
-    user_prompt = build_batch_user_prompt(batch, all_nodes_in_order=all_nodes_in_order)
-    response = _call_with_retry(user_prompt, _MINIMAX_SYSTEM_PROMPT)
-
-    choice = response.choices[0]
-    raw_json = choice.message.content
-
-    # A real failure seen in practice: a too-large batch (148 nodes in one
-    # request) came back with EMPTY content - the model either ran out of
-    # output tokens mid-generation or spent its whole budget on internal
-    # reasoning before ever emitting the visible answer. json.loads("")
-    # on its own just raises an opaque "Expecting value: line 1 column 1"
-    # - unhelpful for figuring out WHY. Surface the actual cause (the
-    # finish_reason the API itself reported) instead, so this points
-    # straight at "batch too big, lower MINIMAX_MAX_PROMPT_TOKENS_PER_REQUEST
-    # and/or raise MINIMAX_MAX_OUTPUT_TOKENS" rather than looking like a
-    # generic JSON bug.
-    if not raw_json or not raw_json.strip():
-        finish_reason = getattr(choice, "finish_reason", "unknown")
-        raise RuntimeError(
-            f"MiniMax returned EMPTY content for a {len(batch)}-node batch "
-            f"(finish_reason={finish_reason!r}). This almost always means the "
-            f"batch was too large for the model to finish its JSON response "
-            f"within the output-token budget (max_tokens={_MAX_OUTPUT_TOKENS}). "
-            f"Fix: lower MINIMAX_MAX_PROMPT_TOKENS_PER_REQUEST (currently "
-            f"{_MAX_PROMPT_TOKENS_PER_REQUEST}) so fewer nodes go into each "
-            f"request, and/or raise MINIMAX_MAX_OUTPUT_TOKENS (currently "
-            f"{_MAX_OUTPUT_TOKENS})."
-        )
-
-    # A third real failure mode: content is non-empty and STARTS with
-    # <think> but never reaches a closing </think> - the model spent its
-    # ENTIRE output budget on reasoning and got cut off before emitting
-    # any real answer at all (distinct from the empty-content case above,
-    # and from a clean <think>...</think>+answer response that
-    # _extract_json_object() already handles by stripping the whole
-    # block). Worth catching explicitly and naming it, rather than letting
-    # it fall through to a confusing "no '{' found" or JSON parse error
-    # further down - the actual fix (shrink the batch and/or raise the
-    # output cap further) is the same as the empty-content case, but the
-    # CAUSE (reasoning-only, never got to the answer) is different enough
-    # to be worth saying plainly.
-    if raw_json.lstrip().startswith("<think>") and "</think>" not in raw_json:
-        finish_reason = getattr(choice, "finish_reason", "unknown")
-        raise RuntimeError(
-            f"MiniMax's response for a {len(batch)}-node batch was cut off while "
-            f"still inside its own <think> reasoning block (finish_reason="
-            f"{finish_reason!r}) - it never reached the actual JSON answer. "
-            f"The reasoning alone used the whole output budget "
-            f"(max_tokens={_MAX_OUTPUT_TOKENS}). Fix: lower "
-            f"MINIMAX_MAX_PROMPT_TOKENS_PER_REQUEST (currently "
-            f"{_MAX_PROMPT_TOKENS_PER_REQUEST}) for shorter batches/shorter "
-            f"reasoning, and/or raise MINIMAX_MAX_OUTPUT_TOKENS further."
-        )
-
-    try:
-        parsed = json.loads(_extract_json_object(raw_json))
-    except json.JSONDecodeError as e:
-        raise RuntimeError(
-            f"MiniMax's response for a {len(batch)}-node batch was not parseable JSON "
-            f"even after stripping markdown fences/preamble. First 300 chars of what "
-            f"it actually returned:\n{raw_json[:300]!r}\n"
-            f"(Original error: {e})"
-        ) from e
-    items = parsed["proposals"] if isinstance(parsed, dict) else parsed
-    proposals = [LinkProposal.model_validate(item) for item in items]
-    return proposals, user_prompt, raw_json
+            server_errors += 1
+            if server_errors >= _MAX_ATTEMPTS:
+                raise
+            wait = _BASE_BACKOFF_SECONDS * 2 ** (server_errors - 1)
+            print(f"  [minimax] {'server error ' + str(status) if status else 'connection error'} - "
+                  f"waiting {wait:.0f}s (retry {server_errors}/{_MAX_ATTEMPTS})")
+            time.sleep(wait + random.uniform(0, 1))
 
 
 def _extract_json_object(text: str) -> str:
-    """
-    MiniMax (like most chat models) sometimes ignores "output ONLY the
-    JSON object, no markdown fences" and wraps its answer in ```json ...
-    ``` anyway, or adds a stray sentence before/after it - a real failure
-    seen in practice: content was non-empty (so the empty-content check
-    above didn't catch it) but json.loads() still failed with "Expecting
-    value: line 1 column 1", because the very first character wasn't '{'.
-    Rather than trust the model's formatting, find the first '{' and the
-    LAST '}' in the response and parse only that slice - robust to
-    surrounding fences/commentary either side, while still failing loudly
-    (via the caller's try/except) if there's no JSON object in there at
-    all.
-
-    SECOND real failure seen in practice, fixed here too: MiniMax-M2.7
-    (a reasoning model) sometimes emits its internal chain-of-thought as
-    ordinary visible content, wrapped in <think>...</think>, BEFORE the
-    real answer - e.g. "<think>\nLet me analyze each node...". That
-    reasoning text can itself contain stray '{'/'}' characters (the model
-    musing about the JSON shape, or quoting a candidate's data), so the
-    naive first-'{'/last-'}' approach above can grab a brace pair that's
-    actually INSIDE the reasoning, not the real answer - producing a
-    slice that LOOKS like JSON but isn't (hence "Expecting property name
-    enclosed in double quotes" rather than a clean parse). Strip any
-    <think>...</think> block FIRST, so the brace search only ever looks
-    at text after the model's reasoning, where the real answer lives.
-    """
+    """The JSON answer inside MiniMax's reply: drop <think>...</think> reasoning, then
+    take the first '{' to the last '}' (it sometimes adds code fences or a sentence)."""
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
-    start = text.find("{")
-    end = text.rfind("}")
-    if start == -1 or end == -1 or end < start:
-        return text  # let json.loads raise its own error on this as-is
-    return text[start : end + 1]
+    start, end = text.find("{"), text.rfind("}")
+    return text if start == -1 or end < start else text[start:end + 1]
 
 
-def propose_edits_for_nodes_batch(
-    nodes_and_candidates: List[Tuple[LinkableNode, List[Candidate]]],
-    all_nodes_in_order: Optional[List[LinkableNode]] = None,
-    return_debug: bool = False,
-):
-    """
-    Same call shape and return type as llm_proposer_groq.py's version - a
-    drop-in swap for pipeline.py (just import this module's version
-    instead).
-
-    CACHED PER NODE (see llm_proposal_cache.py): before calling MiniMax at
-    all, every node is checked against the disk-persistent proposal cache,
-    keyed by (model name, node text + existing links, exact candidate
-    list). A node whose exact question has already been answered by this
-    exact model is served from the cache with ZERO API calls - only
-    genuinely new/changed nodes get batched and actually sent. This is
-    what makes re-running the same post against the same candidate pool
-    (e.g. re-testing after a crash, or comparing against a DIFFERENT
-    node's or post's results) cheap after the first real pass, without
-    ever serving a stale answer: a changed node, a changed candidate list,
-    or a different model name is a guaranteed cache miss, same correctness
-    principle as page_summarizer.py's content-hash cache.
-    """
-    nodes_and_candidates = [(n, c) for n, c in nodes_and_candidates if c]
-    if not nodes_and_candidates:
-        return ([], None, None) if return_debug else []
-
-    all_proposals: List[LinkProposal] = []
-    to_fetch: List[Tuple[LinkableNode, List[Candidate]]] = []
-    cache_hits = 0
-
-    for node, cands in nodes_and_candidates:
-        key = llm_proposal_cache.cache_key(f"{MINIMAX_MODEL}|{_PROMPT_VERSION}", node, cands)
-        cached = llm_proposal_cache.get_cached(key)
-        if cached is not None:
-            all_proposals.extend(cached)
-            cache_hits += 1
+def _split_into_batches(items: List[Tuple[LinkableNode, List[Candidate]]],
+                        all_nodes_in_order) -> List[List[Tuple[LinkableNode, List[Candidate]]]]:
+    """Greedy fill: as many paragraphs per request as fit MAX_PROMPT_TOKENS (chars / 3)."""
+    batches, current = [], []
+    for item in items:
+        trial = current + [item]
+        if len(build_batch_user_prompt(trial, all_nodes_in_order)) // 3 > _MAX_PROMPT_TOKENS_PER_REQUEST and current:
+            batches.append(current)
+            current = [item]
         else:
-            to_fetch.append((node, cands))
+            current = trial
+    return batches + ([current] if current else [])
 
-    if cache_hits:
-        print(f"{cache_hits} node(s) already answered by {MINIMAX_MODEL} for this exact "
-              f"candidate list - served from cache, 0 API calls.")
 
-    if not to_fetch:
-        return (all_proposals, None, None) if return_debug else all_proposals
+def _call_minimax_for_batch(batch, all_nodes_in_order):
+    user_prompt = build_batch_user_prompt(batch, all_nodes_in_order=all_nodes_in_order)
+    choice = _call_with_retry(user_prompt, SYSTEM_PROMPT).choices[0]
+    raw = choice.message.content or ""
+    finish = getattr(choice, "finish_reason", "unknown")
+    fix = (f"Lower MINIMAX_MAX_PROMPT_TOKENS_PER_REQUEST ({_MAX_PROMPT_TOKENS_PER_REQUEST}) for smaller "
+           f"batches and/or raise MINIMAX_MAX_OUTPUT_TOKENS ({_MAX_OUTPUT_TOKENS}).")
+    if not raw.strip():
+        raise RuntimeError(f"MiniMax returned an empty answer for {len(batch)} paragraphs "
+                           f"(finish_reason={finish!r}): the batch was too big to finish. {fix}")
+    if raw.lstrip().startswith("<think>") and "</think>" not in raw:
+        raise RuntimeError(f"MiniMax ran out of output budget while still reasoning, for {len(batch)} "
+                           f"paragraphs (finish_reason={finish!r}). {fix}")
+    try:
+        parsed = json.loads(_extract_json_object(raw))
+    except json.JSONDecodeError as e:
+        raise RuntimeError(f"MiniMax's answer for {len(batch)} paragraphs wasn't JSON. "
+                           f"It began: {raw[:300]!r}") from e
+    items = parsed["proposals"] if isinstance(parsed, dict) else parsed
+    return [LinkProposal.model_validate(item) for item in items], user_prompt, raw
 
-    batches = _split_into_batches(to_fetch, all_nodes_in_order)
 
-    if len(batches) > 1:
-        print(
-            f"{len(to_fetch)} node(s) would exceed MiniMax's per-request token "
-            f"budget in one call - splitting into {len(batches)} smaller requests..."
-        )
-
-    all_prompts: List[str] = []
-    all_raw_jsons: List[str] = []
+def propose_edits_for_nodes_batch(nodes_and_candidates: List[Tuple[LinkableNode, List[Candidate]]],
+                                  all_nodes_in_order: Optional[List[LinkableNode]] = None,
+                                  return_debug: bool = False):
+    """
+    Proposals for every (paragraph, candidate pages) pair: cached answers first, the
+    rest in as few MiniMax requests as fit. With return_debug, also returns the
+    prompts and raw answers (joined with ---BATCH---).
+    """
+    items = [(n, c) for n, c in nodes_and_candidates if c]
+    proposals: List[LinkProposal] = []
+    to_ask = []
+    for node, cands in items:
+        cached = _cache_get(_cache_key(node, cands))
+        if cached is None:
+            to_ask.append((node, cands))
+        else:
+            proposals.extend(cached)
+    if items and len(to_ask) < len(items):
+        print(f"{len(items) - len(to_ask)} paragraph(s) answered from the MiniMax cache (free).")
+    prompts, raws = [], []
+    batches = _split_into_batches(to_ask, all_nodes_in_order) if to_ask else []
     for i, batch in enumerate(batches, start=1):
-        label = f"batch {i}/{len(batches)}" if len(batches) > 1 else "single request"
-        print(f"Calling MiniMax ({MINIMAX_MODEL}) with {len(batch)} node(s) - {label} - please wait...")
-        proposals, user_prompt, raw_json = _call_minimax_for_batch(batch, all_nodes_in_order)
-        print(f"MiniMax responded ({label}).")
-        all_prompts.append(user_prompt)
-        all_raw_jsons.append(raw_json)
-
-        # Split this batch's combined response back out per-node and cache
-        # each node's own slice separately (including an empty list, if the
-        # model proposed nothing for that node - a real, cacheable answer,
-        # not "not yet asked") - so a future run can reuse exactly this
-        # node's result even if it ends up batched differently next time.
-        for node, cands in batch:
-            node_proposals = [p for p in proposals if p.node_id == node.node_id]
-            key = llm_proposal_cache.cache_key(f"{MINIMAX_MODEL}|{_PROMPT_VERSION}", node, cands)
-            llm_proposal_cache.store(key, node_proposals)
-            all_proposals.extend(node_proposals)
-
+        print(f"Calling MiniMax ({MINIMAX_MODEL}) with {len(batch)} paragraph(s), request {i}/{len(batches)}...")
+        got, prompt, raw = _call_minimax_for_batch(batch, all_nodes_in_order)
+        prompts.append(prompt)
+        raws.append(raw)
+        for node, cands in batch:       # cache each paragraph's own answer (an empty list is an answer too)
+            mine = [p for p in got if p.node_id == node.node_id]
+            _cache_put(_cache_key(node, cands), mine)
+            proposals.extend(mine)
     if return_debug:
-        combined_prompt = "\n\n---BATCH---\n\n".join(all_prompts)
-        combined_raw = "\n\n---BATCH---\n\n".join(all_raw_jsons)
-        return all_proposals, combined_prompt, combined_raw
-    return all_proposals
+        return proposals, ("\n\n---BATCH---\n\n".join(prompts) or None), ("\n\n---BATCH---\n\n".join(raws) or None)
+    return proposals

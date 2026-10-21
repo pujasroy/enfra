@@ -1,20 +1,22 @@
 """
-Topic test: does scoring a post against the site's topics at three levels
-(whole post, each section, each paragraph) catch the pages editors link,
-and keep out the links we labelled bad?
+topic_experiment.py - the topic test (research script, not part of the live engine).
+=====================================================================================
 
-Steps (each saves its result under topic_test/ and is skipped when the file exists):
-  names   MiniMax reads the site's page titles and proposes broad topics with
-          narrower subtopics                      -> topic_test/<site>/topics.json
-  sort    Jev puts every page in a broad topic, then in subtopic(s) of it
-                                                  -> topic_test/<site>/pages.json
-  score   Jev scores every broad topic and subtopic (yes/no) against the whole
-          post, each section and each paragraph   -> topic_test/posts/<post>.json
-  report  free: coverage of the editors' links, labelled good/bad links,
-          candidate list sizes, cost             -> topic_test/report.json
+QUESTION IT ANSWERED
+  Does scoring a post against the site's topics at three levels (whole post, each
+  section, each paragraph) catch the pages editors link, and keep out links we
+  labelled bad? Answer: 88% of editor links fall inside a matched topic, but topics
+  don't separate good links from bad - so topics are used for ORDER (topic_engine.py),
+  not as a filter.
 
-    python topic_experiment.py            # all steps
-    python topic_experiment.py report     # just the (free) report
+STEPS (each saves its result under topic_test/ and is skipped when the file exists)
+  names   MiniMax proposes broad topics + subtopics from page titles -> <site>/topics.json
+  sort    Jev puts every page in a broad topic, then subtopic(s)    -> <site>/pages.json
+  score   Jev rates every topic against post / section / paragraph  -> posts/<post>.json
+  report  free: coverage of editor links, labelled links, cost       -> report.json
+
+    python3 topic_experiment.py           # all steps
+    python3 topic_experiment.py report    # just the free report
 
 Jev answers are cached in topic_test/jev_cache.json, so a rerun costs nothing.
 """

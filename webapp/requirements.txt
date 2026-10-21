@@ -1,10 +1,8 @@
-# Everything the web app needs (the repo's own requirements.txt also lists older experiment libraries)
+# Same list as the repo's requirements.txt (the Docker build installs this one).
 fastapi>=0.110
 uvicorn[standard]>=0.29
 beautifulsoup4>=4.12
 requests>=2.31
 pydantic>=2.6
-openai>=1.30
-typesafe-sdk>=0.7
-google-genai>=1.0      # llm_proposer_minimax reuses prompt text from llm_proposer_gemini, which imports it
-groq>=0.9             # ...and schema text from llm_proposer_groq, which imports the Groq SDK
+openai>=1.30          # MiniMax's API is OpenAI-compatible
+typesafe-sdk>=0.7.5   # Jev

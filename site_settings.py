@@ -1,23 +1,23 @@
 """
-site_settings.py
-================
-Per-client interlinking settings. Every client starts on the defaults; a
-client only needs a settings file to change something. Stored next to the
-inventory as inventory/<site>_settings.json (Enfra's app can write it from
-its settings screen):
+site_settings.py - per-client switches (optional; everyone starts on the defaults).
+===================================================================================
 
-{
-  "link_types":     {"product": false, "company": true},   # switch page types on / off
-  "commercial_max": 3,                                     # OPTIONAL: cap links to product / solution /
-                                                           # use-case / integration / comparison / home
-                                                           # pages per post. Unset (default) = no cap:
-                                                           # those pages compete like any other page
-  "exclude_urls":   ["/pricing/", "^https://acme.com/old-"],   # regexes - never link these
-  "extra_sitemaps": ["https://www.acme.com/sitemap.xml"]   # pages outside WordPress to include
-                                                           # (e.g. a marketing site on Webflow)
-}
+WHERE IT SITS
+  pipeline.py loads them at the start of a refresh; jev_linker.py applies them.
 
-Env overrides for testing: LINK_TYPES_OFF=company,product  COMMERCIAL_MAX=1
+FILE: inventory/<site>_settings.json
+  {
+    "link_types":     {"product": false, "company": true},  # switch page types on / off
+    "commercial_max": 3,             # optional cap on product / solution / use-case /
+                                     # integration / comparison / home links per post
+    "exclude_urls":   ["/pricing/"], # regexes - never link these
+    "extra_sitemaps": ["https://www.acme.com/sitemap.xml"]  # pages outside WordPress
+  }
+
+Test overrides (environment): LINK_TYPES_OFF=company,product  COMMERCIAL_MAX=1
+
+MAIN NAMES
+  load(site_key) -> SiteSettings     save(site_key, settings)
 """
 from __future__ import annotations
 

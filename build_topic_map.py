@@ -1,8 +1,11 @@
 """
-Builds topic_map/data.js from the topic test's saved results (topic_test/), so
-topic_map/index.html can show the topical map. Free: reads files only.
+build_topic_map.py - turn the topic test's results into data for the map viewer.
+=================================================================================
 
-    python build_topic_map.py        # then open topic_map/index.html
+Reads topic_test/ (from topic_experiment.py) and writes topic_map/data.js, which
+topic_map/index.html draws. Free: reads files only.
+
+    python3 build_topic_map.py     # then open topic_map/index.html
 """
 from __future__ import annotations
 

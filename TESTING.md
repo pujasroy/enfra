@@ -41,7 +41,7 @@ the URL path), "selector" (CSS for the article body, if `<article>` isn't it), "
 
 | From | Command |
 |---|---|
-| A post in a WordPress seed file | `python3 make_test_case.py from-seed --seed wp_seed_data.json --post 12 --name enfra-12` |
+| A post in a WordPress seed file | `python3 make_test_case.py from-seed --seed <seed.json> --post 12 --name enfra-12` |
 | Any live article + its sitemap | `python3 make_test_case.py from-url --url https://site.com/blog/post/ --sitemap https://site.com/sitemap.xml --name site-post --path-prefix /blog/` |
 | Real titles + meta descriptions for every page (slow, cached, resumable) | `python3 make_test_case.py enrich tests/site-post` |
 
@@ -84,6 +84,17 @@ python3 make_test_case.py enrich tests/frase-<post>     # optional: real titles 
 The article body is found automatically (WordPress, Webflow `.w-richtext`, Ghost,
 HubSpot...); pass `--selector ".your-class"` if it picks the wrong block.
 
+## Topic order vs. today
+
+```bash
+python3 topic_engine.py import-test-maps     # once: the topic test's maps -> the engine
+python3 replay_topics.py                     # free: replays saved runs both ways
+python3 run_case.py --all tests --label base
+TOPIC_PIPELINE=1 python3 run_case.py --all tests --label topics
+```
+Then label the new extra links in each `report_topics_labels.csv` and score again for
+true precision.
+
 ## Reading the score
 
 | Metric | Meaning |
@@ -99,7 +110,7 @@ Miss reasons point at the knob to turn:
 
 | Reason | Knob |
 |---|---|
-| term - real page scored below the bar | `TERM_KEEP` (default 0.60 - check with `--sweep`) |
+| term - real page scored below the bar | `TERM_KEEP` (default 0.55 - check with `--sweep`) |
 | term - found, real page not among its candidates | `TERM_MAX_CANDIDATES` (default 12), better titles (`enrich`) |
 | term - passed but lost to budget / another page | `LINK_DENSITY`, `MAX_LINKS_PER_NODE` |
 | no term match | the anchor isn't in any page's title/slug - site anchors help on real sites |

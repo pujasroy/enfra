@@ -1,33 +1,31 @@
 """
-score_against_gold.py - how close is our linked post to the real one?
+score_against_gold.py - how close is a run to the links a real editor placed?
+==============================================================================
 
-Compares the links our pipeline produced on the Zapier "What is AI
-orchestration?" post with the 45 links Zapier's own editors placed
-(zapier_ground_truth_links.json, stripped out before the run).
+WHERE IT SITS
+    A test case (make_test_case.py) is a real post with its internal links stripped
+    out; those links are the answer key (gold.json). run_case.py runs the engine on the
+    stripped post and calls score() on the result. This file does the comparison.
 
-Works on any test case (make_test_case.py / run_case.py):
-    python3 score_against_gold.py --case tests/enfra-12 tests/enfra-12/report_v3.json
-Without --case it uses the original Zapier files in this folder.
+METRICS (internal links only - CTAs, #anchors and external links are ignored)
+    page recall       editor's target pages we also linked somewhere in the post
+    page precision    our linked pages that are among the editor's (a floor: an editor
+                      not linking a page doesn't make our link wrong - labels decide that)
+    placement         same page AND same paragraph as the editor
+    near placement    same page, same section (H2) as the editor
+    anchor match      for placement hits: same anchor / overlapping words
+    density           links per 100 words, ours vs the editor's
+    Every missed editor link gets a reason (the full funnel, from the run's saved Jev scores).
 
-Input: either
-  * the HTML report from run_live_demo.py  (report_zapier_jev.html), or
-  * the JSON run_live_demo.py now writes next to it (report_zapier_jev.json),
-    which also lets this script explain WHY each real link was missed.
+ALSO
+    replay()   re-runs only the word-link selection with different settings from the Jev
+               scores saved in a run - no API calls, free. Used to tune thresholds.
+    sweep()    replay() over a grid of settings, pooled across cases.
+    *_labels.csv  every link we added that the editor didn't: fill in good / bad, and
+                  those labels become true precision.
 
-    python3 score_against_gold.py report_zapier_jev.html
-    python3 score_against_gold.py report_zapier_jev_v2.json
-    python3 score_against_gold.py report_a.json report_b.json      # side by side
-
-Metrics (all on internal blog links only - CTAs, #anchors, external links ignored)
-  page recall       real target pages we also linked somewhere in the post
-  page precision    our linked pages that are among the real targets
-  placement         same page AND same paragraph as the editor
-  near placement    same page, same section (H2) as the editor
-  anchor match      for placement hits: exact anchor / overlapping words
-  density           links per 100 words, ours vs theirs
-  anchor length     average words per anchor, ours vs theirs
-
-Precision is a floor: an editor not linking a page doesn't make our link wrong.
+    python3 score_against_gold.py --case tests/zapier-ai-orchestration tests/zapier-ai-orchestration/report_v4b.json
+    python3 score_against_gold.py --case tests/x tests/x/report_a.json tests/x/report_b.json   # side by side
 """
 from __future__ import annotations
 
@@ -44,34 +42,24 @@ from bs4 import BeautifulSoup
 
 from parser import parse_post
 
-GOLD_PATH = "zapier_ground_truth_links.json"
-POOL_PATH = "zapier_full_candidate_pool.json"
-LIVE_PATH = "zapier_live_content.json"
-SITE = "https://zapier.com"
+SITE = ""          # the case's site, so relative links resolve (set by Case)
 
 
 class Case:
-    """Answer key, page titles and the stripped post - from a test case folder or the legacy Zapier files."""
+    """A test case folder: the stripped post, the site's pages (pool) and the answer key (gold)."""
 
-    def __init__(self, case_dir: Optional[str] = None):
+    def __init__(self, case_dir: str):
         global SITE
-        if case_dir:
-            meta = json.load(open(os.path.join(case_dir, "case.json"), encoding="utf-8"))
-            seed = json.load(open(os.path.join(case_dir, "seed.json"), encoding="utf-8"))
-            SITE = meta["site_url"]
-            post = next(p for p in seed if int(p["id"]) == int(meta["post_id"]))
-            self.before_html = post.get("content_raw", "")
-            self.pool = {norm(p["url"]): {"id": int(p["id"]), "title": p["title"], "url": p["url"]}
-                         for p in seed if int(p["id"]) != int(meta["post_id"])}
-            self.gold = json.load(open(os.path.join(case_dir, "gold.json"), encoding="utf-8"))["original_links"]
-            self.name = meta["name"]
-            _alias_same_titles(self.pool)
-        else:
-            SITE = "https://zapier.com"
-            self.before_html = json.load(open(LIVE_PATH, encoding="utf-8"))["content_html"]
-            self.pool = load_pool()
-            self.gold = json.load(open(GOLD_PATH, encoding="utf-8"))["original_links"]
-            self.name = "zapier (legacy files)"
+        meta = json.load(open(os.path.join(case_dir, "case.json"), encoding="utf-8"))
+        seed = json.load(open(os.path.join(case_dir, "seed.json"), encoding="utf-8"))
+        SITE = meta["site_url"]
+        post = next(p for p in seed if int(p["id"]) == int(meta["post_id"]))
+        self.before_html = post.get("content_raw", "")
+        self.pool = {norm(p["url"]): {"id": int(p["id"]), "title": p["title"], "url": p["url"]}
+                     for p in seed if int(p["id"]) != int(meta["post_id"])}
+        self.gold = json.load(open(os.path.join(case_dir, "gold.json"), encoding="utf-8"))["original_links"]
+        self.name = meta["name"]
+        _alias_same_titles(self.pool)
 
 
 def _alias_same_titles(pool: Dict[str, Dict]) -> None:
@@ -109,25 +97,10 @@ def words(s: str) -> Set[str]:
 # --------------------------------------------------------------------------
 # Loading
 # --------------------------------------------------------------------------
-def load_pool() -> Dict[str, Dict]:
-    pool = json.load(open(POOL_PATH, encoding="utf-8"))
-    return {norm(p["url"]): {"id": int(p["post_id"]), "title": p["title"], "url": p["url"]} for p in pool}
-
-
-def after_html_from(path: str) -> Tuple[str, Optional[Dict]]:
-    if path.endswith(".json"):
-        data = json.load(open(path, encoding="utf-8"))
-        return data["new_html"], data
-    soup = BeautifulSoup(open(path, encoding="utf-8").read(), "html.parser")
-    for head in soup.select(".panel-header"):
-        if head.get_text(strip=True) == "After":
-            body = head.find_next_sibling(class_="panel-body")
-            frame = body.find("iframe")
-            if frame is not None and frame.get("srcdoc"):   # newer reports render the post in a frame
-                inner = BeautifulSoup(frame["srcdoc"], "html.parser")
-                return inner.body.decode_contents(), None
-            return body.decode_contents(), None
-    sys.exit(f"{path}: couldn't find the 'After' panel - is this a run_live_demo report?")
+def after_html_from(path: str) -> Tuple[str, Dict]:
+    """The refreshed post and the whole run record, from run_case.py's report_<label>.json."""
+    data = json.load(open(path, encoding="utf-8"))
+    return data["new_html"], data
 
 
 def sections_of(nodes) -> Dict[str, int]:
@@ -417,7 +390,7 @@ def replay(run_json: str, case_dir: Optional[str], keep: float, density: float,
         import jev_linker as _jl
         opening, intro = tl.post_layout([n for n in nodes if _jl.is_linkable(n) or n.tag_name in _jl.HEADING_TAGS])
         chosen = tl.select_links(found, order, max(1, -(-int(words * density) // 100)), crowd=cr,
-                                 opening=opening, intro=intro)
+                                 opening=opening, intro=intro, layout=tl.block_layout(nodes))
     finally:
         tl.MAX_LINKS_PER_NODE, tl.FIRST_MENTION_SLACK = old
     pages = {t.page.url for t in chosen}
@@ -460,8 +433,8 @@ def sweep(runs: List[Tuple[str, Optional[str]]], keeps=(0.45, 0.5, 0.55, 0.6, 0.
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("runs", nargs="+", help="report .html or run .json")
-    ap.add_argument("--case", help="test case folder (default: the original Zapier files)")
+    ap.add_argument("runs", nargs="+", help="run .json files (report_<label>.json)")
+    ap.add_argument("--case", required=True, help="the test case folder")
     ap.add_argument("--sweep", action="store_true", help="replay term-link selection at several thresholds (free)")
     a = ap.parse_args()
     if a.sweep:

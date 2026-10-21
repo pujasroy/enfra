@@ -1,10 +1,59 @@
 [
-  {"name": "ahrefs", "sitemap": ["https://ahrefs.com/blog/post-sitemap.xml", "https://ahrefs.com/blog/post-sitemap2.xml"],
-   "path_prefix": "/blog/", "exclude": "/blog/(category|author|page)/", "enrich": true},
-  {"name": "backlinko", "sitemap": "https://backlinko.com/post-sitemap.xml", "enrich": true},
-  {"name": "smashing", "sitemap": "https://www.smashingmagazine.com/sitemap.xml",
-   "path_prefix": "/20", "exclude": "desktop-wallpaper", "enrich": true},
-  {"name": "realpython", "sitemap": "https://realpython.com/sitemap.xml",
-   "exclude": "^/(courses|quizzes|tutorials|learning-paths|lessons|podcasts|office-hours|account|team|sponsorships|contact|start-here|products|resources|ref|search|community|interview|join|newsletter)(/|$)",
-   "enrich": true}
+  {
+    "name": "ahrefs",
+    "sitemap": [
+      "https://ahrefs.com/blog/post-sitemap.xml",
+      "https://ahrefs.com/blog/post-sitemap2.xml"
+    ],
+    "path_prefix": "/blog/",
+    "exclude": "/blog/(category|author|page)/",
+    "enrich": true
+  },
+  {
+    "name": "smashing",
+    "sitemap": "https://www.smashingmagazine.com/sitemap.xml",
+    "path_prefix": "/20",
+    "exclude": "desktop-wallpaper",
+    "enrich": true
+  },
+  {
+    "name": "realpython",
+    "sitemap": "https://realpython.com/sitemap.xml",
+    "exclude": "^/(courses|quizzes|tutorials|learning-paths|lessons|podcasts|office-hours|account|team|sponsorships|contact|start-here|products|resources|ref|search|community|interview|join|newsletter)(/|$)",
+    "enrich": true
+  },
+  {
+    "name": "frase",
+    "sitemap": "https://www.frase.io/sitemap.xml",
+    "path_prefix": "/blog/",
+    "exclude": "^/blog/(category|categories|tag|tags|author|authors|page)(/|$)",
+    "enrich": true,
+    "sample": 40
+  },
+  {
+    "name": "enfra",
+    "sitemap": "https://enfra.ai/sitemap.xml",
+    "path_prefix": "/blog/",
+    "enrich": true,
+    "min_links": 4
+  },
+  {
+    "name": "backlinko",
+    "sitemap": "https://backlinko.com/sitemap_index.xml",
+    "enrich": true,
+    "wordpress": true
+  },
+  {
+    "name": "yoast",
+    "sitemap": "https://yoast.com/sitemap_index.xml",
+    "enrich": true,
+    "wordpress": true
+  },
+  {
+    "name": "wpbeginner",
+    "sitemap": "https://www.wpbeginner.com/sitemap_index.xml",
+    "enrich": true,
+    "wordpress": true,
+    "sample": 30
+  }
 ]

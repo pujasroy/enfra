@@ -1,76 +1,30 @@
 """
-parser.py
-=========
-STEP 1 from the theory: "Parse, don't stringify."
+parser.py - step 1: turn post HTML into "nodes" we can safely edit.
+=====================================================================
 
-Turns raw post HTML into:
-  (a) a BeautifulSoup tree we keep around for the patch step later, and
-  (b) a list of LinkableNode objects - text-bearing tags (p, li, h2-h6,
-      figcaption, td, th), PLUS a second pass for "leaf" <div>s that are
-      being used as a paragraph substitute (see below).
+WHERE IT SITS
+  pipeline.py calls parse_post() first. Every later step talks about node ids,
+  never raw HTML, and patcher.py uses the same tree to apply edits.
 
-Anything that isn't a text tag - <img>, <figure> itself, <script>,
-shortcodes, embeds - is walked over but never converted into a
-LinkableNode. That's the whole trick: those elements simply never enter
-the data structure the LLM gets to see, so there is no code path by which
-the LLM's output could reference or remove them. This is what "images
-stop showing up" bugs structurally, rather than by careful prompting.
+WHAT A NODE IS
+  A piece of text that could hold a link: p, li, h2-h6, figcaption, td, th, plus
+  two special cases below. Each gets an id ("n0", "n1", ...) in reading order,
+  stored on the tag as a data attribute so the patcher finds the exact same tag.
+  Images, figures, scripts, embeds and shortcodes never become nodes, so no later
+  step can touch them - that is what keeps "images disappeared" bugs impossible.
 
-figcaption, td and th are included deliberately, as text-bearing tags
-just like a paragraph. This doesn't mean they WILL get links -
-candidates.py's similarity check and the LLM still only propose a link
-when the text is genuinely relevant to some real page, same as any other
-node. Including them here only makes that text ELIGIBLE, not targeted.
+THE THREE PASSES
+  1  text tags        the tags listed above
+  2  leaf <div>s      a div with text and NO block tags inside is used as a paragraph;
+                      a wrapper div (one with paragraphs inside) is skipped
+  3  loose text       text sitting directly inside a container, between blocks
+                      (<div>some words <p>..</p></div>) is wrapped in a new, plain <span>
+                      so it has something to carry an id. This is the one place the
+                      engine adds markup that wasn't there; a bare span looks identical.
 
-DIVS ARE DIFFERENT AND NEED THEIR OWN PASS. A <div> is used both as a
-genuine paragraph substitute (some editors/themes output plain text
-inside a <div> instead of wrapping it in <p>) AND as a generic layout
-wrapper (e.g. <div class="entry-content"> around the WHOLE post). Those
-two uses can't be told apart by tag name alone. Naively adding "div" to
-TEXT_TAGS would be wrong: an outer wrapper div would swallow every
-paragraph inside it into one giant merged node, destroying the
-per-paragraph granularity this whole design depends on.
-
-The fix: a second pass, AFTER the main tag pass, that only accepts a
-<div> as a node if it is a "leaf" - it has real text, but contains NO
-nested block-level tags (no nested div, p, li, heading, table, figure,
-etc.). That's the signal that distinguishes "someone used a div instead
-of a p" from "this is a structural wrapper." A wrapper div automatically
-fails this check (it has other divs/paragraphs inside it), so it's
-correctly skipped, while its genuine leaf-div children still get caught.
-
-THIRD PASS: LOOSE TEXT WITH NO WRAPPING TAG AT ALL. Consider
-<div>hi this is my seo post <p>lol</p> <img src=""></div> - the words
-"hi this is my seo post" aren't wrapped in ANY tag; they're a bare text
-fragment sitting directly inside the div, mixed alongside a <p> sibling
-and an <img> sibling. The div itself fails the leaf check above (it
-contains a <p>, a block-level tag), so pass two correctly excludes it as
-a wrapper - but that leaves the loose text with nowhere to go: our whole
-node system works by stamping a node_id attribute onto an EXISTING tag,
-and a bare text fragment isn't a tag, so it has nothing to attach an ID
-to. It would be silently invisible without a third pass.
-
-The fix: for every container that ISN'T already a claimed node, group its
-direct children into "runs" - consecutive stretches of loose text and
-inline tags (span, strong, em, a, b, i, br - anything NOT in
-BLOCK_LEVEL_TAGS) sitting between block-level siblings. Any run that
-contains real text gets wrapped in a brand-new, empty <span> carrying the
-node_id, purely so that text has something to attach an id to and
-something the patcher can find again later.
-
-IMPORTANT TRADE-OFF: this is the one place in the whole pipeline that
-inserts NEW markup rather than only reading existing tags differently.
-The synthetic <span> stays in the final HTML even if that node is never
-edited - it's visually invisible (a bare <span> renders identically to
-unwrapped text, no styling, no layout change), but it is a small,
-deliberate exception to the "untouched content stays byte-identical"
-guarantee everywhere else in this pipeline. Necessary because there's no
-other way to make previously-unaddressable text addressable at all.
-
-Each node gets a stable node_id (e.g. "n0", "n1", ...) assigned by walking
-the tree in document order, and we record IDs directly on the BeautifulSoup
-tags (as a data-attribute) so the patcher can find the exact same DOM element
-again later without any fuzzy matching.
+MAIN NAMES
+  parse_post(html) -> ParsedPost
+  ParsedPost         .soup (the live tree), .nodes (LinkableNode list), .node(id), .tag_for(id)
 """
 
 from __future__ import annotations
@@ -244,10 +198,7 @@ def _make_node(tag: Tag, node_id: str) -> LinkableNode:
         ExistingLink(node_id=node_id, anchor_text=a.get_text(), href=a.get("href", ""))
         for a in tag.find_all("a")
     ]
-    # tag.name is "p", "li", "h2", "span" (for the synthetic loose-text-run
-    # wrapper from pass 3), etc. - recorded so candidates.py's context-window
-    # grouping can tell a real heading apart from everything else without
-    # re-parsing the HTML itself. See models.py's LinkableNode.tag_name.
+    # tag.name ("p", "li", "h2", or "span" for a loose-text run) - see LinkableNode.tag_name
     return LinkableNode(
         node_id=node_id, text=tag.get_text(), existing_links=existing_links, tag_name=tag.name,
     )

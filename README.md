@@ -1,176 +1,296 @@
-# Interlinking Engine (prototype)
+# Interlinking Engine
 
-Fixes the WordPress internal-linking reliability problem by never letting an
-LLM regenerate or rewrite full post HTML. Instead: parse the post into
-individual text nodes -> LLM proposes structured edits only (no HTML, no
-free-typed URLs) -> deterministic validator rejects anything hallucinated ->
-deterministic patcher edits only the exact matched nodes -> safety check ->
-write to WordPress with an automatic revision snapshot.
+Adds internal links to a blog post the way a good editor would: short, natural anchors
+pointing at the page that explains the term, without ever letting a language model
+rewrite the post's HTML.
 
-## Run it
+**Core idea:** the post is parsed into small pieces of text ("nodes"). Models only *propose*
+edits as structured data ("link these words in node n7 to page 1234"). Plain code checks
+every proposal, applies only the ones that pass to exactly those nodes, and checks the
+result again before anything is written. Images, embeds, other paragraphs and external
+links come out byte-identical.
+
+Two models, two jobs:
+
+| Model | Job | Why this model |
+|---|---|---|
+| **Jev** (TypeSafe) | *Decides*: which page a phrase or paragraph should link to | Cheap (~$0.042 per million input tokens), answers as probabilities and scores we can put thresholds on |
+| **MiniMax** | *Writes*: anchor text for the few fallback links, and topic names for topic maps | Good at language; used as little as possible |
+
+---
+
+## 1. The pipeline (one post)
+
+Entry point: `pipeline.refresh_internal_links(post_id, wp, dry_run=True)`.
 
 ```
+ post HTML
+    │
+    ▼
+ 1 parser.py ──────────── HTML → tree + nodes (p, li, h2–h6, td, leaf divs, loose text)
+    │
+ 2 inventory.py ───────── the site's pages: title + meta description only (delta-synced)
+    │
+ 3 link_health.py ─────── existing internal links that now point at a dead page
+    │
+ 4 jev_linker.py ──────── which page does each node link to?
+    │    ├─ A. term links (term_linker.py)  phrase in the text → page that explains it
+    │    │      └─ optional: topic order (topic_engine.py, TOPIC_PIPELINE=1)
+    │    └─ B. fallback (Stages 1–3)        no phrase matched, but Jev is very sure
+    │
+ 5 proposals ──────────── term links → INJECTION edits (anchor = the phrase, no LLM)
+    │                     dead links → URL_REPLACE or REMOVE_LINK (no LLM)
+    │                     fallback   → llm_proposer_minimax.py writes the anchor
+    │
+ 6 validator.py ───────── accept / reject each proposal with plain code
+ 7 patcher.py ─────────── apply accepted edits to those nodes only
+ 8 safety checks ──────── same images, no lost links, external links untouched
+ 9 wp_client.py ───────── write back (WordPress keeps a revision) – skipped on dry runs
+    │
+    ▼
+ render_report.py ─────── before / after HTML report
+```
+
+### Step by step
+
+1. **Parser** (`parser.py`) – gives every piece of linkable text a stable id (`n0`, `n1`, …)
+   stored on the tag itself. Anything that isn't text (images, scripts, shortcodes) never
+   becomes a node, so no later step can touch it.
+2. **Inventory** (`inventory.py`, `wp_client.py`, `sitemap_source.py`, `page_types.py`) –
+   every page the post may link to, as **title + meta description only**. Stored once per
+   site and delta-synced: new / edited / removed pages are detected so cached Jev answers
+   stay correct. Each page gets a type (blog, docs, product, integration, … junk) from free
+   signals (WordPress type, sitemap name, URL words); junk is never a target.
+3. **Link health** (`link_health.py`) – an internal link that 404s is repaired from Jev's pick
+   (URL_REPLACE) or unwrapped (REMOVE_LINK). A rule, not a judgment call, so no LLM.
+4. **Target selection** (`jev_linker.py`) – see section 2.
+5. **Proposals** – term links are already exact phrases, so they become edits directly.
+   Only fallback paragraphs go to MiniMax (section 3).
+6. **Validator** (`validator.py`) – the anchor must be real text in that node, patchable
+   (not starting inside a `<strong>`, not overlapping a link), the target page must exist and
+   be published, not the post itself, and each page is linked at most once. The URL always
+   comes from `wp.resolve_permalink(page_id)` – a model never types a URL.
+7. **Patcher** (`patcher.py`) – changes only the tags named by the accepted edits. A phrase
+   may cross inline tags (`Our <strong>SEO</strong> tools`) and keeps its formatting.
+8. **Safety checks** (`pipeline._run_safety_checks`) – same number of images; links only
+   removed where a REMOVE_LINK said so; every external, `#anchor`, `mailto:` and `tel:` link
+   identical before and after. One difference aborts the write.
+9. **Write** – only when not a dry run, nothing needs human review, and the checks passed.
+
+---
+
+## 2. Jev logic (`jev_linker.py`, `term_linker.py`)
+
+Jev answers three kinds of question:
+
+| Type | Answer | Used for |
+|---|---|---|
+| **Choice** | one option, with a probability for every option | "which of these pages is the explainer of *'machine learning'* here?" |
+| **Noul** | yes/no as a score 0–1 | "is this page a good link for this term?" (absolute, not relative) |
+| **Score** | a rubric rating | topic ratings 0–3 (topic tools) |
+
+Every answer is cached by its exact request (`jev_answer_cache.json`), so re-running an
+unchanged post costs nothing. Requests are sized by length; a request Jev rejects as too
+long is split in half and retried.
+
+### Route A – term links (main route)
+
+Editors link a short **term** to the page that explains it. So:
+
+1. **Term index** (code, free) – terms from every page's title and URL slug, plus the
+   anchors the site's own editors already use for that page (`site_anchors.py`, the
+   strongest signal). Terms shared by too many pages are dropped as vague.
+2. **Match** (code, free) – find terms verbatim in each paragraph (also reordered or
+   inflected: "automated workflows" ≈ "workflow automation"; extended to the head noun:
+   "RPA" → "RPA tools"). The anchor is always words already in the post.
+3. **Judge** (Jev, one request per paragraph) – per matched term, one Choice over the pages
+   that carry it + one Noul per page.
+4. **Select** (code) – the best term → page pairs for the whole post:
+   - a link needs Noul fit ≥ `TERM_KEEP` (0.55); an ordinary one-word anchor needs 0.63
+   - each page linked once; the **first mention** wins unless a later one scores 0.20 higher
+   - never in the opening paragraph if the page has another mention
+   - a link budget of ~1 link per 100 words, at most 2 per paragraph
+   - anchor rules: no comma inside, no small word at either end ("across"), no filler alone
+5. **Placement nudges** (not bans) – a mention in a bullet counts 0.10 weaker; a link right
+   next to another link (same paragraph, or the bullet after a linked bullet) moves to the
+   page's next mention if that one scores within 0.10. If no link landed in the intro, the
+   best intro mention is moved there. **Crowding**: at most 6 links in any ~100-word stretch.
+
+### Route B – fallback (paragraphs no term covered)
+
+| Stage | Scope | Question | Result |
+|---|---|---|---|
+| 1 | each **section** (H2 to H2) | Choice over the whole inventory, in groups of ≤250 pages | ~shortlist per section (cached; new/edited pages re-checked with one Noul each) |
+| 2 | each **paragraph** | Choice over its section shortlist | top ~10 finalists |
+| 3 | each paragraph | Noul per finalist + Choice over finalists + "none" | the pick |
+
+Small sites (≤40 pages) skip Stage 1; short shortlists (≤20) skip Stage 2. A fallback link
+needs relevance ≥ `FALLBACK_MIN` (0.85) and may use at most `FALLBACK_SHARE` (30%) of the
+link budget, so the fallback only adds links Jev is very sure about. Paragraphs with a dead
+link always go through this route to find a replacement.
+
+**Paragraph shortlist** = the section shortlist from Stage 1, narrowed per paragraph by
+Stage 2. We tested replacing it with pages from the paragraph's topics (section 4): the
+section shortlist held the editor's page 70% of the time, topic candidates 10%, so the
+shortlist stays.
+
+---
+
+## 3. MiniMax logic (`llm_proposer_minimax.py`)
+
+MiniMax only sees **fallback** paragraphs – term links never need it.
+
+1. **Input per paragraph:** its text, the paragraphs before and after (context), its existing
+   links, and Jev's pick (plus up to 2 other pages Jev rated "keep"), each as title + excerpt.
+2. **Cache** – each paragraph is looked up first (`llm_proposal_cache.json`, keyed by model,
+   prompt version, text and candidates). A repeat costs nothing.
+3. **Batcher** – the rest are packed greedily into as few requests as fit ~20,000 prompt
+   tokens. One request sees many paragraphs, so it can avoid giving one page to two of them.
+4. **Output** – JSON proposals: INJECTION (link 1–4 existing words verbatim) or
+   GENERATED_INJECTION (reword ≤6 words into an anchor that names the page – always marked
+   *needs human review*, so the post is never auto-published with one).
+5. **Parsing** – `<think>…</think>` reasoning is stripped, the JSON is cut out of the reply,
+   every entry is validated against the `LinkProposal` schema. Rate limits and server errors
+   are retried with back-off.
+6. `pipeline.py` then rejects anchors over 5 words or breaking the anchor rules, and the
+   validator checks the rest like any other proposal.
+
+MiniMax's API is OpenAI-compatible (`openai` package, MiniMax base URL, `MINIMAX_API_KEY`).
+
+---
+
+## 4. Topical maps (`topic_maps.py`, `topic_engine.py`)
+
+A **topical map** groups a site's pages into broad topics and subtopics.
+
+**Building a map** (once per site, a few minutes, ~$0.05 per 1,000 pages):
+1. sitemap → every page, typed; junk and other languages dropped → titles + metas
+2. **MiniMax names** broad topics and subtopics from the titles (one call)
+3. **Jev sorts** every page into a broad topic, then into subtopic(s) of it
+4. **Page roles** (Jev, one cheap Choice per page): intro / howto / list / compare / product / news / other
+
+**Scoring a page** against the map: Jev rates every topic 0–3 against the whole page, each
+section and each paragraph (~$0.02–0.10 per page).
+
+**How the engine uses it – topic order** (`TOPIC_PIPELINE=1`, post level only): after term
+links are chosen, walk them in reading order; the first plain multi-word mention of a
+subtopic ("content refresh") links that subtopic's **intro page** (the pillar), if Jev rated
+it a fair fit for the phrase (≥ `TOPIC_INTRO_MIN`, 0.40). Later mentions keep the deeper
+pages; a specific phrase ("content refresh checklist") keeps the page it names.
+
+**What we measured (8 test posts):**
+
+| Idea | Result | Decision |
+|---|---|---|
+| Topics as a filter (only link pages in the post's topics) | 88% of editor links are in a matched topic, but good and bad links look the same; placement 53 → 43 | not used |
+| Out-of-topic links need fit 0.85 | true precision 88% → 92%, but 10 good links lost | not used |
+| Topic candidates instead of section shortlists (`TOPIC_MEANING=1`) | editor's page found 10% vs 70% | off |
+| Placement nudges | bullet links 42 → 34, two links in one paragraph 20 → 8, exact spot 53 → 56, recall and precision unchanged | **on** |
+| Topic order | being measured (`replay_topics.py`) | off until measured |
+
+The map is also a standalone web app (section 6).
+
+---
+
+## 5. Testing
+
+A **test case** is a real published post with its internal links stripped; the editors'
+original links are the answer key. Full guide: [TESTING.md](TESTING.md).
+
+```bash
+set -a; source .env; set +a                                 # TYPESAFE_API_KEY, MINIMAX_API_KEY
+python3 run_case.py --all tests --label base                # every case + a summary
+TOPIC_PIPELINE=1 python3 run_case.py --all tests --label topics
+python3 run_case.py --sweep base                            # threshold sweep from saved scores, free
+python3 -m unittest                                         # offline unit tests, free
+```
+
+| Tool | What it does |
+|---|---|
+| `make_test_case.py` | build test cases from a live URL, a saved page, a seed file, or whole sites (`discover-all`) |
+| `run_case.py` | run the pipeline on a case (always a dry run) and score it |
+| `score_against_gold.py` | recall, precision, placement, anchor match, miss reasons; **true precision** from your good/bad labels |
+| `replay_topics.py` | topic order vs. today, from saved runs (free) |
+| `topic_experiment.py`, `build_topic_map.py` | the original topic test and its viewer (`topic_map/`) |
+
+---
+
+## 6. Web apps and deploy
+
+| App | Run locally | What it is |
+|---|---|---|
+| `webapp/server.py` | `uvicorn webapp.server:app --port 8000` | paste a page's HTML → full engine → before / after |
+| `webapp/map_server.py` | `uvicorn webapp.map_server:app --port 8001` | enter any site → its topical map; score any page |
+
+Deployed: the map API on **Render** (free plan, `render.yaml`, `Dockerfile`; maps are lost
+when the free server sleeps) and the static page `map_web/` on **Netlify**, which forwards
+`/api/*` to Render (`map_web/netlify.toml`). Netlify needs no environment variables.
+
+Keys live in `.env` locally (git-ignored) or in Render's environment settings – never in
+the browser code: `TYPESAFE_API_KEY`, `MINIMAX_API_KEY`, optional `APP_PASSWORD` (sent as the
+`X-App-Password` header).
+
+---
+
+## 7. Files
+
+| File | Role |
+|---|---|
+| `pipeline.py` | the whole refresh for one post (entry point) |
+| `parser.py` | HTML → nodes |
+| `models.py` | shared data shapes (`LinkableNode`, `LinkProposal`, `ValidatedEdit`, …) |
+| `inventory.py` | the site's pages, delta-synced |
+| `wp_client.py` | the only file that talks to WordPress |
+| `sitemap_source.py` | pages from sitemaps (non-WordPress sites) |
+| `page_types.py` | page type per URL |
+| `site_settings.py` | per-client switches |
+| `site_anchors.py` | the site's existing anchor → page links |
+| `link_health.py` | dead-link detection and fix |
+| `jev_linker.py` | Jev client + target selection (term route + fallback stages) |
+| `term_linker.py` | term index, matching, selection, placement nudges, crowding |
+| `topic_engine.py` | topic order inside the engine |
+| `topic_maps.py` | build / score topical maps (+ API routes) |
+| `llm_proposer_minimax.py` | MiniMax anchors for fallback links |
+| `validator.py` | deterministic accept / reject |
+| `patcher.py` | apply edits to the tree |
+| `render_report.py` | before / after HTML report |
+| `run_case.py`, `make_test_case.py`, `score_against_gold.py`, `replay_topics.py` | testing |
+| `topic_experiment.py`, `build_topic_map.py`, `topic_map/`, `topic_test/` | the topic research |
+| `webapp/`, `map_web/`, `Dockerfile`, `render.yaml` | web apps and deploy |
+| `test_*.py` | offline unit tests |
+| `archive/` | old experiments and data (git-ignored, kept only on your Mac) |
+
+Every file starts with a header saying what it does, where it sits in the pipeline and its
+main functions.
+
+---
+
+## 8. Main settings (environment variables)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `TERM_KEEP` | 0.55 | Jev fit a term link needs |
+| `TERM_ONE_WORD_KEEP` | 0.63 | … for an ordinary one-word anchor |
+| `LINK_DENSITY` | 1.0 | link budget, links per 100 words |
+| `MAX_LINKS_PER_NODE` | 2 | links per paragraph |
+| `FIRST_MENTION_SLACK` | 0.20 | a later mention wins only if this much better |
+| `TERM_BULLET_NUDGE` / `TERM_ADJACENT_NUDGE` | 0.10 / 0.10 | placement nudges |
+| `TERM_INTRO_LINK` | 1 | move the best intro mention into the intro |
+| `CROWD_SPAN` / `CROWD_MAX` | 100 / 6 | at most 6 links in ~100 words |
+| `JEV_FALLBACK` | 1 | 0 = term links only |
+| `FALLBACK_MIN` / `FALLBACK_SHARE` | 0.85 / 0.30 | fallback bar and budget share |
+| `TOPIC_PIPELINE` | 0 | 1 = topic order |
+| `TOPIC_INTRO_MIN` | 0.40 | fit an intro page needs to take a first mention |
+| `JEV_MOCK` | 0 | 1 = offline fake Jev (free, meaningless) |
+| `MAX_ANCHOR_WORDS` / `MAX_REWORD_WORDS` | 5 / 6 | MiniMax anchor limits |
+
+The full list, with the measurements behind each value, is in the headers of
+`term_linker.py`, `jev_linker.py` and `topic_engine.py`.
+
+## Setup
+
+```bash
 pip3 install -r requirements.txt
-export GEMINI_API_KEY=your-key-here
-python3 demo.py
+printf 'TYPESAFE_API_KEY=...\nMINIMAX_API_KEY=...\n' > .env    # then put your real keys in .env
 ```
-
-No WordPress site needed to see it work — that's mocked
-(`wp_client.FakeWordPressSite`) with the exact same interface the real
-version would have. The LLM call is NOT mocked: `pipeline.py` calls the
-real Gemini API through `llm_proposer_gemini.py`, so a `GEMINI_API_KEY` is
-required to run `demo.py` (there used to be a `llm_proposer.py` mock for a
-fully offline run; it was removed once the real integration became the
-only proposer).
-
-`candidates.py` now uses a *real* local embedding model
-(`sentence-transformers` / `all-MiniLM-L6-v2`) for semantic similarity
-between node text and page titles — not a mock. The first run downloads
-the model automatically (~80MB, one time, then cached locally). This
-requires normal internet access to huggingface.co; it will fail inside a
-network-restricted sandbox, but works fine on a regular laptop.
-
-## Filtering candidates for large sites
-
-`pipeline.py` has two ways to tell the LLM what pages it's allowed to link
-to, and picks between them automatically based on how many pages a site
-actually has (`CANDIDATE_POOL_FILTER_THRESHOLD`, default 60 pages):
-
-- **Below the threshold**: `candidates.get_all_candidates()` - the LLM sees
-  every real page, no pre-filtering, so 100% of relevance judgment is the
-  model's call. Fine for a small site, and the most accurate option when
-  it's affordable.
-- **At/above the threshold**: `candidates.get_candidates()` - a per-node
-  shortlist (default top 5), so a site with hundreds/thousands of posts
-  doesn't put its whole inventory into every node's prompt. Scores a
-  blend of (a) semantic cosine similarity between a RETRIEVAL QUERY and
-  each page's title+summary, using a (configurable, see below) local
-  embedding model, and (b) a lexical-overlap bonus for cases (usually
-  product/proper names) where the exact words matter and embeddings
-  alone can be marginal. See `candidates.py`'s module docstring for the
-  full reasoning and `test_candidates_filter.py` for the mechanics being
-  verified offline (fake embeddings - real tuning needs the real model,
-  see below).
-
-  The "RETRIEVAL QUERY" is NOT just the node's own text in isolation - it's
-  widened with a small, structure-aware window of the node's immediate
-  neighbors (`CANDIDATES_CONTEXT_WINDOW_BEFORE`/`_AFTER` below), so a
-  sentence that only makes sense next to the one before it ("...this
-  integration...") still has something to match on. This changes ONLY
-  what text gets searched FOR candidates - the LLM still only ever edits
-  the one original node_id, and the patcher still only ever touches that
-  one DOM tag. See `candidates.py`'s `_context_window_text()` and
-  `test_candidates_filter.py` scenario 6.
-
-Tunable via env vars, no code change needed:
-
-| Env var | Default | What it controls |
-|---|---|---|
-| `CANDIDATE_POOL_FILTER_THRESHOLD` | `60` | Pool size (page count) at which `pipeline.py` switches from the full list to the per-node filter |
-| `CANDIDATES_EMBEDDING_MODEL` | `all-MiniLM-L6-v2` | Any `sentence-transformers` model name OR a local directory (e.g. `finetune_candidates_model.py`'s output) - see "Training a domain-specific embedding model" below |
-| `CANDIDATES_MIN_SIMILARITY` | `0.38` | Blended-score cutoff below which a candidate is dropped |
-| `CANDIDATES_LEXICAL_BONUS_WEIGHT` | `0.25` | How much weight the lexical-overlap bonus adds on top of the semantic score |
-| `CANDIDATES_TOP_K` | `5` | Max candidates returned per node |
-| `CANDIDATES_CONTEXT_WINDOW_BEFORE` | `1` | How many preceding nodes to widen the retrieval query with (stops after including a heading, if hit) |
-| `CANDIDATES_CONTEXT_WINDOW_AFTER` | `1` | How many following nodes to widen the retrieval query with (stops before a heading, never includes it) |
-| `WP_MAX_CANDIDATE_PAGES` | `200` | Pagination safety cap (pages of 100 posts each) for `wp_client.list_candidate_pages()` |
-
-## Training a domain-specific embedding model
-
-`all-MiniLM-L6-v2` is a decent, free, general-purpose baseline, but it's a
-**symmetric** similarity model (trained on "are these two sentences
-alike?"), while what `candidates.py` actually does is **asymmetric
-retrieval** (a short paragraph finding a relevant page) - a model trained
-for that shape (`e5`, `bge`, Cohere's `embed-v3`) is a reasonable upgrade
-to try before any fine-tuning at all, and is a one-line swap via
-`CANDIDATES_EMBEDDING_MODEL` (no code change). Compare any candidate model
-against the current one using `tune_candidate_filter.py`'s eval set - don't
-take this README's word for which is better, that eval harness exists
-specifically so you don't have to.
-
-Beyond swapping the base model, two scripts fine-tune MiniLM (or any other
-sentence-transformers-compatible model) specifically for "does this
-paragraph belong linked to this page" - **both need real internet access,
-so neither runs in a network-locked sandbox**:
-
-1. **`build_training_data.py`** - harvests REAL, already-labeled training
-   pairs for free: a real blog post's EXISTING internal links ARE positive
-   examples of "this paragraph and this page title are related" - no
-   manual labeling needed. Walks each seed domain's sitemap, parses every
-   post with the SAME `parser.py` the real pipeline uses, and turns every
-   existing internal link into a `(paragraph_text, target_page_title,
-   label=1)` row, plus shuffled negatives. `SEED_DOMAINS` leads with
-   Enfra's own blog (`enfra.ai`) - its own editorial linking judgment is
-   the closest thing to ground truth for Enfra's own content - followed by
-   a few well-known SEO/marketing blogs (Backlinko, Ahrefs, Moz) for
-   broader marketing-content vocabulary and style. Checks `robots.txt`
-   before fetching anything and fetches slowly/politely - read its module
-   docstring before pointing it at a new domain. Writes `training_data.jsonl`.
-
-2. **`finetune_candidates_model.py`** - fine-tunes a base model on that
-   dataset with `MultipleNegativesRankingLoss` (the standard loss for
-   "these two texts belong together" when you only have positive pairs -
-   it treats every OTHER title in the same training batch as an implicit
-   negative). Reports a BEFORE vs. AFTER accuracy number on a held-out
-   split, so you have actual evidence the fine-tune helped before trusting
-   it, and saves the result to `finetuned-interlinking-model/`.
-
-Then point the real pipeline at it with no code change:
-```
-export CANDIDATES_EMBEDDING_MODEL="$(pwd)/finetuned-interlinking-model"
-```
-Run `tune_candidate_filter.py` again with this model set to confirm it's
-actually an improvement on real, held-out cases before relying on it - a
-fine-tune that overfits the training domain is a real risk with a dataset
-this size, which is exactly what that comparison is for.
-
-Two scripts exist to justify (and let you re-tune) those defaults against
-real data, rather than eyeballing them - **both need the real embedding
-model, so they need to run on an unrestricted machine, not this sandbox**:
-
-- `tune_candidate_filter.py` - sweeps `MIN_SIMILARITY`/`LEXICAL_BONUS_WEIGHT`
-  over a small hand-labeled eval set and reports precision/recall/F1 per
-  setting. Extend `EVAL_CASES` with real (node text, correct target page)
-  pairs from an actual client site before trusting a change for it.
-- `benchmark_candidate_filter_cost.py` - makes the actual cost problem
-  concrete: roughly how many tokens `get_all_candidates()`'s full
-  inventory adds to one node's prompt vs. `get_candidates()`'s top-5
-  shortlist, at a range of pool sizes, plus how fast the filter's own
-  (numpy-vectorized) scoring stays as that pool grows. This one's compute
-  benchmark half doesn't need the real model and DOES run in this sandbox.
-
-## Files, in the order the pipeline uses them
-
-| File | Theory step | What it does |
-|---|---|---|
-| `models.py` | contract | Pydantic schemas every other file shares, incl. the LLM's forced output shape (`LinkProposal`) |
-| `wp_client.py` | — | All WordPress REST API access lives here. `resolve_permalink()` is the only source of truth for URLs. |
-| `parser.py` | 1. Parse, don't stringify | HTML -> DOM tree + list of text-only `LinkableNode`s. Images/shortcodes/etc. never become nodes. |
-| `candidates.py` | 2. Candidate generator | Per-node shortlist of real target pages, built before any LLM call. Blended semantic (configurable embedding model, title+summary) + lexical-overlap score over a context-widened retrieval query, disk-cached, numpy-vectorized - see "Filtering candidates for large sites" above. |
-| `llm_proposer_gemini.py` | 3. LLM call, structured output only | Real Gemini API call. Sends a batch of nodes (any size, including one) + their candidates to the LLM; forces a `LinkProposal` JSON array back via Gemini's structured-output mode. No `href` field the model can write freely. |
-| `validator.py` | 4. Validator | Deterministic checks (anchor is real substring, claimed existing link is real, target page exists) + resolves the real href. Rejects anything that fails. |
-| `patcher.py` | 5. Patch applier | Edits only the exact DOM node matched by `node_id`. Everything else serializes back byte-identical. |
-| `pipeline.py` | 6/7. Safety net + review | Wires it all together, runs image/link-count assertions before writing, supports `dry_run=True` for a review-before-push UI. |
-| `demo.py` | — | End-to-end runnable example with a seeded fake post. |
-
-## What to swap for production
-
-1. **`wp_client.py`** — replace `FakeWordPressSite` with real `requests` calls
-   to `GET/POST /wp-json/wp/v2/posts/{id}` using Application Password auth
-   (or however Enfra already authenticates to customer WP sites).
-2. **`llm_proposer_gemini.py`** — already the real Gemini structured-output
-   call, using `list[LinkProposal]` directly as the schema (every call goes
-   through `propose_edits_for_nodes_batch`, even for a single node, as a
-   batch of one — there's no separate single-node call path anymore). If
-   Enfra ends up on a different LLM provider, swap this file's
-   `_call_with_retry` body for that provider's structured-output/tool-calling
-   equivalent — `build_batch_user_prompt` is already production-shaped and
-   provider-agnostic.
-3. **`candidates.py`** — already uses real MiniLM embeddings; consider
-   swapping for whatever embedding/vector-search setup Enfra's actual
-   backend already maintains for other content-analysis features (if one
-   exists), so you're not maintaining two separate embedding pipelines.
-4. Wire `pipeline.refresh_internal_links(post_id, wp, page_titles, dry_run=True)`
-   into the review UI (point 7) so a writer sees the diff before it's pushed;
-   call it again with `dry_run=False` on approval, or automatically if you
-   decide to skip manual review once you trust the validator's track record.
+`.env` is git-ignored; never commit it or paste keys anywhere else.

@@ -1,21 +1,27 @@
 """
-models.py
-=========
-Shared data shapes for the interlinking engine.
+models.py - the shared data shapes (Pydantic), so a missing field fails loudly.
+================================================================================
 
-This is the "contract" layer. Every other file imports these classes instead
-of passing raw dicts around, so that a typo or a missing field fails loudly
-(Pydantic validation error) instead of silently producing broken HTML later.
+WHERE IT SITS
+  Imported by almost every file. Data passes between steps as these classes,
+  never as loose dicts.
 
-Maps to the theory:
-- LinkableNode / ExistingLink  -> output of the PARSER step (point 1)
-- Candidate                    -> output of the CANDIDATE GENERATOR step (point 2)
-- LinkProposal                 -> the JSON schema the LLM must fill in (point 3)
-                                   Notice there is NO "href" or "url" field the
-                                   model can write freely into - it can only
-                                   point at a target_post_id we already gave it.
-- ValidatedEdit                -> what comes out of the VALIDATOR (point 4),
-                                   the only thing the PATCHER is allowed to apply.
+THE SHAPES, IN PIPELINE ORDER
+  LinkableNode / ExistingLink   parser.py output: one editable piece of text and its links
+  Candidate                     a page a node may link to (id, title, url, excerpt)
+  LinkProposal                  what a proposer (term linker, link_health or MiniMax) wants
+                                to do. It names a target_post_id, never a URL - the URL is
+                                looked up later, so a model can't invent one.
+  ValidatedEdit                 validator.py output, the only thing patcher.py applies
+  Operation                     the edit types:
+                                  INJECTION            new link on existing words
+                                  URL_REPLACE          same words, new target
+                                  STRING_REPLACE       same target, new words
+                                  URL_STRING_REPLACE   both change
+                                  REMOVE_LINK          dead link, no replacement: keep the text
+                                  GENERATED_INJECTION / GENERATED_REPLACE
+                                                       MiniMax reworded a short phrase;
+                                                       always needs human review
 """
 
 from __future__ import annotations
@@ -84,22 +90,15 @@ class LinkableNode(BaseModel):
     node_id: str
     text: str                       # plain text extracted from the node
     existing_links: List[ExistingLink] = Field(default_factory=list)
-    # The DOM tag this node came from ("p", "li", "h2", ...) - set by
-    # parser.py. Optional/defaulted so every existing call site that builds
-    # a LinkableNode by hand (tests, build_training_data.py's harvesting,
-    # etc.) keeps working unchanged. Used by candidates.py's context-window
-    # grouping to know where a HEADING boundary is when it widens a node's
-    # retrieval query to include its immediate neighbors - see that file's
-    # _context_window_text() for why that matters. Not used anywhere in the
-    # validator/patcher - the LLM still only ever edits the one node_id this
-    # was already identified by, regardless of tag_name.
+    # The DOM tag this node came from ("p", "li", "h2", "span" for loose text) - set by
+    # parser.py. Used to find headings (sections), bullets (placement nudges) and the intro.
     tag_name: Optional[str] = None
 
 
 class Candidate(BaseModel):
     """
     One real, existing internal page the LLM is allowed to link to.
-    Produced entirely by our own retrieval code (point 2) - the LLM never
+    Produced entirely by our own code (jev_linker.py) - the LLM never
     sees this data until we hand it a shortlist, and it can never invent
     an entry that isn't in this list.
     """
@@ -126,7 +125,7 @@ class Candidate(BaseModel):
 
 class LinkProposal(BaseModel):
     """
-    THE STRUCTURED OUTPUT SCHEMA the LLM must return (point 3).
+    THE STRUCTURED SCHEMA every proposer fills in (term linker, link_health, MiniMax).
 
     This is the single most important object in the whole system. Notice what
     is deliberately absent: no "html" field, no "href" field, no free-text
@@ -171,7 +170,7 @@ class LinkProposal(BaseModel):
 
 class ValidatedEdit(BaseModel):
     """
-    Output of the validator (point 4). Only objects of this type are allowed
+    Output of the validator. Only objects of this type are allowed
     to reach the patcher. new_href has been resolved by OUR code from
     WordPress's own permalink for target_post_id - it was never typed by the
     LLM. new_href is Optional because REMOVE_LINK has no target at all - it

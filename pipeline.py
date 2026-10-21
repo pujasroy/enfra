@@ -1,65 +1,44 @@
 """
-pipeline.py
-===========
-Wires all the steps together into the thing you'd actually call from
-Enfra's content-refresh flow: refresh_internal_links(post_id).
+pipeline.py - the whole engine for ONE post: refresh_internal_links(post_id, wp).
+==================================================================================
 
-Order of operations (matches the numbered list from the conversation):
-  1. parser.parse_post           - HTML -> tree + LinkableNodes
-  1.5. link_health.find_broken_links - EDGE CASE: for each node, check if any
-                                    EXISTING link is now dead (deleted page /
-                                    404). If so, skip the LLM for that node
-                                    entirely and deterministically decide
-                                    URL_REPLACE (good candidate found) or
-                                    REMOVE_LINK (no good candidate) - see
-                                    link_health.py for why this doesn't need
-                                    an LLM call at all.
-  2. inventory.Inventory.sync_from_wp - the site's pages as TITLE + META
-                                    DESCRIPTION only (never content, never
-                                    an LLM summary), stored once per site
-                                    and delta-synced each run: new / edited
-                                    / removed pages are detected so cached
-                                    Jev shortlists stay correct.
-  2.5 jev_linker.select_targets   - TypeSafe Jev narrows the whole inventory
-                                    to a pick per node, in three stages
-                                    (section shortlist -> top 10 -> yes/no +
-                                    final pick). Replaces the MiniLM
-                                    embedding retrieval in candidates.py,
-                                    which is no longer used here. Headings
-                                    and CTAs are never linked; nodes with a
-                                    dead link are always considered so step
-                                    1.5 can repair them from Jev's pick.
-  3. llm_proposer_minimax.propose_edits_for_nodes_batch - real MiniMax call
-                                    (all eligible nodes in ONE request per
-                                    post), proposes structured edits only.
-                                    It now sees just Jev's pick (plus up to
-                                    2 other pages Jev rated "keep") for
-                                    each node, and nodes where Jev said
-                                    "none" are never sent at all.
-  4. validator.validate_all      - deterministic accept/reject, resolves real hrefs
-  5. patcher.apply_all           - surgical DOM patch, nothing else touched
-  6. safety checks + wp.push_post_html - abort on mismatch, else write with
-                                    a revision snapshot taken automatically
-                                    inside WordPressClient.push_post_html
+WHERE IT SITS
+  This is the entry point. Everything else is a step it calls. run_case.py (tests)
+  and webapp/server.py (web app) both end up here.
 
-EXTERNAL LINKS ARE NEVER MODIFIED. Links to other websites, same-page
-"#section" anchors, mailto: and tel: links are left exactly as they are -
-never replaced, re-pointed, re-worded or removed - enforced three times:
-  - link_health.py only ever repairs dead INTERNAL links;
-  - any proposal that would edit an existing non-internal link is rejected
-    before validation (_touches_protected_link);
-  - _run_safety_checks() compares every such link before and after, and
-    aborts the write if a single one changed or disappeared.
-New links are only ever added around plain text, never inside an existing link.
+THE STEPS, IN ORDER
+  1  parser.parse_post            HTML -> a tree + a list of "nodes" (paragraphs, list items, ...)
+  2  inventory.sync_from_wp       the site's pages as title + meta description (delta-synced)
+  3  link_health.find_broken_links  existing internal links that now point at a dead page
+  4  jev_linker.select_targets    Jev decides, per node, which page (if any) to link:
+                                    a) term links: a phrase in the text -> the page that explains it
+                                    b) fallback: no phrase matched, but Jev is very sure of a page
+  5  link proposals                term links become INJECTION edits directly (anchor = the phrase);
+                                  dead links become URL_REPLACE / REMOVE_LINK (no LLM);
+                                  fallback nodes go to MiniMax, which writes the anchor
+                                  (llm_proposer_minimax), then short-anchor rules filter them
+  6  validator.validate_all       deterministic accept / reject; real URLs come from WordPress
+  7  patcher.apply_all            edits only the tags that changed; the rest stays byte-identical
+  8  _run_safety_checks           same images, no lost links, external links untouched
+  9  wp.push_post_html            only if not a dry run, nothing needs review and checks passed
 
-Also point 7 (review surface) is represented here as `dry_run=True`, which
-runs everything up to the patch and returns a diff WITHOUT writing to
-WordPress - that's the hook your UI would call for "show me the changes,
-let the writer approve."
+EXTERNAL LINKS ARE NEVER MODIFIED
+  Links to other sites, "#section" anchors, mailto: and tel: are left exactly as they are.
+  Enforced three times: link_health only repairs internal links; _touches_protected_link
+  rejects any proposal that would edit one; the safety check aborts if one changed.
+
+MAIN NAMES
+  refresh_internal_links(post_id, wp, dry_run=False, inventory=None) -> RefreshResult
+  RefreshResult      original + new HTML, accepted and rejected edits, Jev stats, notes
+
+READS / WRITES
+  Reads the post through wp (real WordPress, or an in-memory fake in tests). Writes back
+  only through wp.push_post_html, which keeps a WordPress revision for rollback.
 """
 
 from __future__ import annotations
 import os
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import List, Dict, Tuple, Optional
 from urllib.parse import urlparse
@@ -173,7 +152,6 @@ def _is_protected_href(href: str, site_domain: str) -> bool:
 def _protected_links(html: str, site_domain: str):
     """Multiset of (href, visible text) for every protected link in the html."""
     from bs4 import BeautifulSoup
-    from collections import Counter
     out = Counter()
     for a in BeautifulSoup(html, "html.parser").find_all("a"):
         href = a.get("href", "")
@@ -391,8 +369,7 @@ def refresh_internal_links(
     # only ones allowed to shrink the link count, so we count them and
     # tell the safety check to permit exactly that much of a drop.
     expected_removals = sum(1 for e in accepted if e.operation == Operation.REMOVE_LINK)
-    from collections import Counter as _Counter
-    added_links = _Counter((e.new_href.strip(), " ".join((e.new_anchor_text or "").split()))
+    added_links = Counter((e.new_href.strip(), " ".join((e.new_anchor_text or "").split()))
                            for e in accepted if e.new_href and e.operation in _ADDS_A_LINK
                            and _is_protected_href(e.new_href, site_domain))
     safety_ok, safety_notes = _run_safety_checks(original_html, new_html, expected_removals, site_domain,
@@ -422,7 +399,7 @@ def refresh_internal_links(
     )
 
     if dry_run or requires_review:
-        return result  # point 7: hand this to a review UI, write nothing
+        return result  # a review UI shows this; nothing is written
 
     if safety_ok and accepted:
         wp.push_post_html(post_id, new_html)   # snapshots a revision internally

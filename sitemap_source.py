@@ -1,18 +1,17 @@
 """
-sitemap_source.py
-=================
-Inventory pages that don't come from the WordPress REST API: a client's
-marketing site on another CMS, a help centre, or a whole site on Webflow /
-HubSpot / Framer. Every CMS publishes a sitemap, so that's the one source
-that works for every client.
+sitemap_source.py - inventory pages that don't come from WordPress.
+====================================================================
 
-  sitemap_entries(sitemap)   every (url, sitemap it was listed in), following
-                             sitemap indexes
-  fetch_metas(urls, site)    title + meta description per URL - fetched ONCE
-                             per URL and cached (inventory/<site>_page_meta.json);
-                             a refresh only fetches URLs it hasn't seen
-  stable_id(url)             a fixed numeric id for a non-WordPress page, far
-                             above WordPress's own ids so the two never collide
+WHERE IT SITS
+  wp_client.list_inventory() (extra_sitemaps), the web app and topic_maps.py use it
+  to list a site's pages from its sitemap - every CMS has one (Webflow, HubSpot, ...).
+
+MAIN FUNCTIONS
+  sitemap_entries(sitemap)   every (url, sitemap it was listed in), following sitemap indexes
+  fetch_metas(urls, site)    title + meta description per URL, fetched once and cached in
+                             inventory/<site>_page_meta.json
+  stable_id(url)             a fixed numeric id for a non-WordPress page (far above WP ids)
+  inventory_rows(...)        pages ready for the inventory
 
 Only titles and meta descriptions are kept - never page content.
 """

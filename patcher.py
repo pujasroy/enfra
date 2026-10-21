@@ -1,17 +1,22 @@
 """
-patcher.py
-==========
-STEP 5 from the theory: deterministic DOM surgery.
+patcher.py - step 7: apply validated edits to the HTML tree, touching nothing else.
+====================================================================================
 
-Takes the ParsedPost (from parser.py, which still holds the live
-BeautifulSoup tree) and a list of ValidatedEdit objects (from validator.py -
-the ONLY things allowed in here), and mutates ONLY the specific tags named
-by node_id. No LLM involved. No full-document regeneration.
+WHERE IT SITS
+  pipeline.py calls apply_all(parsed, accepted) after validator.py. Only
+  ValidatedEdit objects come in; the tree is the one parser.py built.
 
-Because every node we don't touch is left completely alone, when we
-serialize back to HTML at the end, all images/figures/shortcodes/other
-paragraphs come out byte-identical to the input. This is what structurally
-prevents "images disappeared" and "other content got rewritten" bugs.
+HOW IT WORKS
+  Each edit names a node id, so the patcher goes straight to that tag and changes
+  only it: wraps a phrase in <a>, changes an href, moves a link onto other words,
+  or unwraps a dead link. A phrase may cross inline tags ("Our <strong>SEO</strong>
+  tools") and keeps its formatting. Every other tag is left alone, so images,
+  embeds and other paragraphs come out byte-identical.
+
+MAIN NAMES
+  apply_all(parsed, edits) -> new HTML string
+  apply_edit(parsed, edit)                      one edit
+  phrase_is_patchable / relocate_is_patchable   "could this be applied?" - used by validator.py
 """
 
 from __future__ import annotations
@@ -453,7 +458,7 @@ def apply_all(parsed: ParsedPost, edits: List[ValidatedEdit]) -> str:
     """
     Applies every validated edit, then serializes. If ANY edit fails to
     apply cleanly, we abort and raise rather than pushing a half-patched
-    post - see pipeline.py's pre-write safety check (point 6) for the
+    post - see pipeline.py's _run_safety_checks for the
     img/link-count assertions run on the result of this function.
     """
     for edit in edits:

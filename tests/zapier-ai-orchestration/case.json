@@ -4,8 +4,8 @@
  "title": "What is AI orchestration?",
  "post_url": "https://zapier.com/blog/ai-orchestration/",
  "site_url": "https://zapier.com",
- "pages": 4228,
- "gold_links": 46,
+ "pages": 4258,
+ "gold_links": 49,
  "source": {
   "type": "legacy",
   "files": [
@@ -13,5 +13,8 @@
    "zapier_ground_truth_links.json"
   ]
  },
- "created": "2026-10-18 21:55"
+ "created": "2026-10-18 21:55",
+ "sitemaps_added": [
+  "https://zapier.com/sitemap.xml"
+ ]
 }

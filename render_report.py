@@ -1,36 +1,22 @@
 """
-render_report.py
-=================
-Turns a RefreshResult (pipeline.py) into a single self-contained HTML file
-you can open in a browser: the actual post rendered before/after, side by
-side, with the specific links that changed highlighted right in place -
-plus the same accepted/rejected/review list run_live_demo.py already
-prints to the terminal, laid out for someone reading over your shoulder
-rather than a terminal.
+render_report.py - a before/after HTML report of one refresh, to open in a browser.
+===================================================================================
 
-WHY THIS EXISTS: run_live_demo.py's terminal output (operation name, old
-anchor -> new anchor, reason) is accurate but isn't something you'd show
-someone in a meeting - it's a diagnostic log, not a demo. This is the
-"show, don't tell" version: your manager sees the actual paragraph, with
-the actual link, actually changed, in the actual post.
+WHERE IT SITS
+  run_case.py and the web app call it with the RefreshResult from pipeline.py.
 
-HOW THE HIGHLIGHTING WORKS (no changes needed to patcher.py/pipeline.py):
-this doesn't hook into the patch process at all - it just diffs the two
-already-produced HTML strings (original_html vs new_html) at the anchor
-level:
-  - every (visible text, href) pair that exists in the BEFORE html but not
-    the AFTER html is a link that got removed or changed -> highlighted
-    red/struck-through in the BEFORE pane.
-  - every (visible text, href) pair that exists in the AFTER html but not
-    the BEFORE html is a link that got added or changed -> highlighted
-    green in the AFTER pane.
-A link whose text+href are identical in both (untouched) is left alone.
-This naturally covers URL_REPLACE, STRING_REPLACE, URL_STRING_REPLACE,
-INJECTION, and the GENERATED_* ops - anything that changes what an anchor
-says or points to shows up as a removed+added pair. A REMOVE_LINK edit
-only produces a removed entry (the text stays, just unwrapped from the
-<a>), which is exactly the right visual: the plain text is there, the red
-strikethrough one is gone.
+WHAT IT SHOWS
+  The post before and after, side by side, with changed links highlighted in place
+  (red = removed or changed in BEFORE, green = added or changed in AFTER), plus the
+  accepted / rejected / needs-review edit lists with Jev's reasons.
+
+HOW THE HIGHLIGHTING WORKS
+  It doesn't hook into the patcher. It compares the (visible text, href) pairs of the
+  two HTML strings: pairs only in BEFORE are marked red, pairs only in AFTER green,
+  identical links are left alone. That covers every edit type.
+
+MAIN FUNCTION
+  render_html_report(result, post_title, mode_label, output_path)
 """
 
 from __future__ import annotations

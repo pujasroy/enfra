@@ -1,5 +1,11 @@
 """
-topic_maps.py - a topical map of any website, for the web app's /api/maps endpoints.
+topic_maps.py - build a topical map of any website (and score a page against it).
+==================================================================================
+
+WHERE IT SITS
+  Used by the map web app (webapp/map_server.py, /api/maps routes from make_router)
+  and by topic_engine.py, which reads the saved maps. Two models split the work:
+  MiniMax NAMES the topics (one call per site); Jev SORTS pages into them and SCORES.
 
   build a map (once per site, a few minutes):
     sitemap -> every page (typed, junk and other languages left out) -> titles + meta
@@ -19,6 +25,11 @@ Environment:
   MAPS_DIR        where maps are saved (default webapp/maps; on Render use a persistent disk)
   MAP_MAX_PAGES   pages sorted per site (default 6000)
   MAX_PAGES_TO_FETCH  titles + metas fetched per site (default 1500; the rest get a title from the URL)
+MAIN NAMES
+  start(kind, host, target, fn) -> MapJob   run a build / score in a background thread, with progress
+  build_map / build_from_pages  the build itself       name_topics / sort_pages  its steps
+  score_page(job, host, url, ...)  topic ratings for one page       load_map(host)
+  make_router(check, ...)       the FastAPI routes
 """
 from __future__ import annotations
 

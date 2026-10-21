@@ -1,24 +1,24 @@
 """
-inventory.py
-============
-The site's content inventory: every page we're allowed to link to, as
-TITLE + META DESCRIPTION only. Never full content, never an LLM summary.
+inventory.py - step 2: the pages a post may link to, as title + meta description only.
+======================================================================================
 
-Stored once per site in a JSON file and kept current by DELTA sync:
-  * fetch the lightweight list (id, url, title, meta, modified) from WordPress
-  * compare with what's stored -> added / changed / removed page ids
-  * save, bumping a version number only when something actually changed
+WHERE IT SITS
+  pipeline.py syncs it at the start of every refresh; jev_linker.py and
+  term_linker.py read pages from it. Never full content, never an LLM summary.
 
-jev_linker.py uses the delta to keep its cached section shortlists correct:
-new or edited pages get re-checked, removed pages get dropped, and nothing
-else is re-scored. That's what keeps a refresh cheap without going stale
-when a better page is published.
+HOW IT WORKS
+  Stored once per site (inventory/<site>.json) and kept current by DELTA sync:
+  fetch the light list (id, url, title, meta, modified) -> compare with what's stored
+  -> added / changed / removed ids -> save, bumping a version only when something changed.
+  jev_linker.py uses the delta so cached shortlists pick up new pages and drop removed ones.
 
-Meta description source, in order:
-  1. Yoast   (yoast_head_json.description on the posts endpoint)
-  2. RankMath / manual meta exposed as `meta_description` by a custom field
-  3. WordPress's own excerpt (free, always there)
-If the excerpt is just the title repeated, meta is left empty.
+  Meta description, first one found: Yoast -> a meta_description field -> the excerpt.
+
+MAIN NAMES
+  Inventory.for_site(base_url)    load (or start) a site's inventory
+  .sync_from_wp(wp) -> SyncDelta  refresh it from WordPress (+ extra sitemaps)
+  .get(id), .ids(), .changed_since(version), .removed_since(version)
+  Page                            id, url, title, meta, type, ...
 """
 from __future__ import annotations
 

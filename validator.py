@@ -1,16 +1,24 @@
 """
-validator.py
-============
-STEP 4 from the theory - THE LAYER THAT ACTUALLY FIXES YOUR BUG.
+validator.py - step 6: accept or reject every proposed edit, with plain code.
+=============================================================================
 
-Takes one LinkProposal (whatever the LLM said) and either:
-  - rejects it, with a logged reason (nothing reaches WordPress), or
-  - turns it into a ValidatedEdit, with new_href resolved from WordPress
-    itself (never from the model's output).
+WHERE IT SITS
+  pipeline.py runs validate_all() on every proposal (term links, dead-link fixes,
+  MiniMax edits) before anything reaches patcher.py. No LLM here, so nothing here
+  can hallucinate.
 
-Every check here is deterministic code - no LLM involved - which is exactly
-why it can't hallucinate. Run this on EVERY proposal before it's allowed
-anywhere near the patcher.
+WHAT IT CHECKS
+  - the anchor is real text in the node (or, for a rewording, the replaced words are)
+  - the patcher can apply it (it doesn't start inside a <strong>, doesn't overlap a link)
+  - anchor and generated text are a sensible length
+  - the existing link it edits really exists in that node
+  - the target page exists, is published, and isn't the post itself
+  - each page is linked at most once per run (first proposal wins)
+
+MAIN NAMES
+  validate_all(proposals, parsed, wp, current_post_id) -> (accepted, rejected)
+  validate_proposal(...) -> ValidatedEdit        raises RejectionError with the reason
+  The new link's URL is always wp.resolve_permalink(target_post_id), never the model's text.
 """
 
 from __future__ import annotations

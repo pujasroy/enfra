@@ -1,4 +1,10 @@
-"""Offline tests for topic_maps.py (fake Jev, no MiniMax, no network)."""
+"""
+test_topic_maps.py - offline tests for topic_maps.py (map building and page scoring).
+======================================================================================
+Fake Jev, no MiniMax, no network, no cost.
+
+    python3 -m unittest test_topic_maps
+"""
 import json
 import os
 import shutil

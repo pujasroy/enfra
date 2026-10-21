@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Topic map</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Topic map</h1>
+      <p class="sub" id="cost"></p>
+    </div>
+    <nav class="sites" id="sites" aria-label="Site"></nav>
+  </header>
+
+  <section class="controls" aria-label="Controls">
+    <label class="ctl">
+      <span class="ctl-label">Post</span>
+      <select id="post"></select>
+    </label>
+    <div class="ctl">
+      <span class="ctl-label">A topic counts as matched at <b id="t-val"></b></span>
+      <input type="range" id="t" min="0.5" max="3" step="0.25" value="1">
+      <span class="scale"><span>0 absent</span><span>1 named in passing</span><span>2 discussed</span><span>3 main subject</span></span>
+    </div>
+    <fieldset class="ctl levels">
+      <legend class="ctl-label">Levels</legend>
+      <label><input type="checkbox" data-level="post" checked><i class="sw sw-post"></i>Whole post</label>
+      <label><input type="checkbox" data-level="section" checked><i class="sw sw-section"></i>Section</label>
+      <label><input type="checkbox" data-level="paragraph" checked><i class="sw sw-para"></i>Paragraph</label>
+    </fieldset>
+    <label class="ctl grow">
+      <span class="ctl-label">Find a topic or page</span>
+      <input type="search" id="q" placeholder="e.g. content refresh">
+    </label>
+  </section>
+
+  <main class="layout">
+    <section class="map-wrap" aria-label="Topic map">
+      <div class="map-head">
+        <p id="lens" class="lens" hidden></p>
+        <p class="hint" id="map-hint">Click a broad topic to zoom in, a subtopic to see its pages. Scroll to zoom, drag to move.</p>
+        <button class="ghost small" id="reset">Reset view</button>
+      </div>
+      <svg id="map" role="img" aria-label="Broad topics as large circles, their subtopics as smaller circles inside, sized by number of pages"></svg>
+      <div class="legend" aria-hidden="true">
+        <span><i class="dot d-post"></i>matched by the whole post</span>
+        <span><i class="dot d-section"></i>by a section only</span>
+        <span><i class="dot d-para"></i>by a paragraph only</span>
+        <span><i class="dot d-none"></i>not matched</span>
+        <span><i class="badge">3</i>editor links to its pages</span>
+      </div>
+      <div class="tip" id="tip" hidden></div>
+    </section>
+
+    <aside class="panel" aria-label="Details">
+      <div class="tabs" role="tablist">
+        <button role="tab" data-tab="summary" aria-selected="true">Summary</button>
+        <button role="tab" data-tab="topic" aria-selected="false">Subtopic</button>
+        <button role="tab" data-tab="paras" aria-selected="false">Paragraphs</button>
+      </div>
+      <div class="tab-body" id="tab-summary"></div>
+      <div class="tab-body" id="tab-topic" hidden></div>
+      <div class="tab-body" id="tab-paras" hidden></div>
+    </aside>
+  </main>
+
+  <script src="d3.min.js"></script>
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

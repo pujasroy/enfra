@@ -1,6 +1,22 @@
 """
-term_linker.py
-==============
+term_linker.py - term links: link a phrase in the text to the page that explains it.
+====================================================================================
+
+WHERE IT SITS
+  Route A of jev_linker.py (the main route). Pure code except step 3, which asks Jev.
+  Its output becomes deterministic INJECTION edits in pipeline.py - no LLM writes
+  the anchor, so the anchor is always words already in the post.
+
+MAIN NAMES
+  TermIndex(pages, site_anchors)   terms per page, from titles, slugs and the site's own anchors
+  judge_paragraph(...)             step 3: one Jev Choice + Nouls per matched term
+  select_links(links, ..., layout) steps 4-5: the final set for the post
+  TermLink                         one candidate: anchor, page, score, alts (other pages' fits)
+  block_layout(nodes)              which nodes are bullets and what sits next to what (nudges)
+  anchor_ok(anchor, score)         anchor rules: no comma inside, no small word at the ends
+  Crowding                         keeps links from piling up in one stretch of text
+
+HOW IT WORKS
 Term-first internal linking - how human editors actually link.
 
 Editors link a short TERM that appears in the text ("machine learning",
@@ -37,6 +53,12 @@ Settings (env vars):
   MAX_LINKS_PER_NODE    2      links per paragraph
   FIRST_MENTION_SLACK   0.20   a later mention only wins if it scores this much higher
   TERM_SKIP_OPENING     1      never link in the post's opening paragraph if the page has another mention
+  TERM_BULLET_NUDGE     0.10   a mention in a bullet counts this much weaker (a nudge, not a ban)
+  TERM_ADJACENT_NUDGE   0.10   a link right next to another (same paragraph, or the bullet after a
+                               linked bullet) moves to the page's next mention if that one scores
+                               within this. Replayed on 8 posts: bullets 42 -> 34, two links in one
+                               paragraph 20 -> 8, back-to-back linked bullets 7 -> 5, exact spot
+                               53 -> 56 links, recall and true precision unchanged.
   TERM_INTRO_LINK       1      if no link landed in the intro (before the first H2), move the best intro
                                mention there (never the opening paragraph)
                                Replayed on 6 posts: placement 40% -> 42%, Enfra 2 -> 4 of 11 exact, every
@@ -64,8 +86,8 @@ import math
 import os
 import re
 from collections import defaultdict
-from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from dataclasses import dataclass, field
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from inventory import Inventory, Page
 import page_types
@@ -87,6 +109,10 @@ MAX_DF_MULTI = _i("TERM_MAX_DF_MULTI", "40")
 LINK_DENSITY = _f("LINK_DENSITY", "1.0")
 MAX_LINKS_PER_NODE = _i("MAX_LINKS_PER_NODE", "2")
 FIRST_MENTION_SLACK = _f("FIRST_MENTION_SLACK", "0.20")
+# Placement nudges (not bans): a link in a bullet, or right next to another link,
+# counts as this much weaker when the page has a comparable mention elsewhere.
+BULLET_NUDGE = _f("TERM_BULLET_NUDGE", "0.10")
+ADJACENT_NUDGE = _f("TERM_ADJACENT_NUDGE", "0.10")
 # Placement learned from editors (frase, Zapier, Backlinko, Enfra): they almost
 # never link in a post's opening paragraph (3 of 147 links), they link an EARLY
 # mention rather than the best-scoring one, and most posts get a link in the
@@ -376,6 +402,7 @@ class TermLink:
     page: Page
     score: float
     choice_prob: float
+    alts: Dict[int, float] = field(default_factory=dict)   # every page Jev rated for this phrase: fit
 
 
 def judge_paragraph(jev, state: Dict, spans: List[Span], inv: Inventory,
@@ -419,7 +446,10 @@ def judge_paragraph(jev, state: Dict, spans: List[Span], inv: Inventory,
             if best is None or score > best[0]:
                 best = (score, pid, fit, prob)
         if best and best[2] >= TERM_KEEP:
-            out.append(TermLink(sp.node_id, sp.text, sp.start, inv.get(best[1]), best[2], best[3]))
+            vetoed = choice.get("choice") == "none" and choice.get("confidence", 0) >= 0.6
+            alts = {pid: f for pid in sp.candidates
+                    for f in [ans.get(f"t{si}_{pid}", {}).get("noul", 0.0)] if not vetoed or f >= 0.85}
+            out.append(TermLink(sp.node_id, sp.text, sp.start, inv.get(best[1]), best[2], best[3], alts))
         if trace is not None:
             trace.append({"term": sp.text, "start": sp.start, "end": sp.end,
                           "candidates": list(sp.candidates),
@@ -586,10 +616,22 @@ def post_layout(nodes) -> Tuple[Optional[str], Set[str]]:
     return opening, intro
 
 
+def block_layout(nodes) -> Dict[str, Tuple[str, Optional[str], Optional[str]]]:
+    """{node_id: (tag, previous text block, next text block)}: what sits next to what."""
+    blocks = [n for n in nodes if getattr(n, "tag_name", "p") not in _HEADINGS and (n.text or "").strip()]
+    out = {}
+    for i, n in enumerate(blocks):
+        out[n.node_id] = (n.tag_name, blocks[i - 1].node_id if i else None,
+                          blocks[i + 1].node_id if i + 1 < len(blocks) else None)
+    return out
+
+
 def select_links(found: List[TermLink], node_order: Dict[str, int], budget: int,
                  used_pages: Optional[Dict[int, int]] = None, links_per_page: int = 1,
                  crowd: Optional[Crowding] = None, commercial_max: Optional[int] = None,
-                 opening: Optional[str] = None, intro: Optional[Set[str]] = None) -> List[TermLink]:
+                 opening: Optional[str] = None, intro: Optional[Set[str]] = None,
+                 prefer: Optional[Callable[[TermLink], bool]] = None,
+                 layout: Optional[Dict[str, Tuple[str, Optional[str], Optional[str]]]] = None) -> List[TermLink]:
     """
     Each page once (links_per_page), first mention preferred, at most
     MAX_LINKS_PER_NODE per paragraph, best scores first, within budget.
@@ -599,6 +641,16 @@ def select_links(found: List[TermLink], node_order: Dict[str, int], budget: int,
     / integration / comparison / home pages (page_types.COMMERCIAL).
     `opening` / `intro` (from post_layout): skip the opening paragraph when the
     page has another mention, and make sure the intro gets one link.
+    `prefer` (e.g. "the page is in the post's topical cluster"): in a cluttered
+    paragraph - more first-mention candidates than MAX_LINKS_PER_NODE - the
+    preferred pages take that paragraph's slots first. Nothing else changes: each
+    paragraph keeps the same places in the overall order.
+    `layout` ({node_id: (tag, previous node id, next node id)}, from block_layout)
+    turns on the placement nudges: a mention in a bullet counts BULLET_NUDGE
+    weaker, and a link that would sit right next to another one (same
+    paragraph, or the bullet after a linked bullet) moves to the page's next
+    mention when that one scores within ADJACENT_NUDGE. A clearly better link
+    still goes in the bullet or next to its neighbour.
     """
     used_pages = dict(used_pages or {})
     if SKIP_OPENING and opening:
@@ -611,15 +663,44 @@ def select_links(found: List[TermLink], node_order: Dict[str, int], budget: int,
     # first mention: per page, the earliest occurrence scoring within SLACK of
     # the best goes first; the page's other occurrences are fallbacks in case
     # that paragraph is already full.
+    def tag(o) -> str:
+        return (layout or {}).get(o.node_id, ("p", None, None))[0]
+
+    def eff(o) -> float:                 # the score selection ranks by (the nudged one)
+        return o.score - (BULLET_NUDGE if layout and tag(o) == "li" else 0.0)
+
     primary: List[TermLink] = []
     backup: List[TermLink] = []
     for pid, occ in by_page.items():
-        top = max(o.score for o in occ)
+        top = max(eff(o) for o in occ)
         occ.sort(key=lambda o: (node_order.get(o.node_id, 0), o.start))
-        pick = next(o for o in occ if o.score >= top - FIRST_MENTION_SLACK)
+        pick = next(o for o in occ if eff(o) >= top - FIRST_MENTION_SLACK)
         primary.append(pick)
         backup.extend(o for o in occ if o is not pick)
-    preferred = sorted(primary, key=lambda o: -o.score) + sorted(backup, key=lambda o: -o.score)
+    ranked = sorted(primary, key=lambda o: -eff(o))
+    if prefer is not None:
+        by_node: Dict[str, List[int]] = defaultdict(list)
+        for i, o in enumerate(ranked):
+            by_node[o.node_id].append(i)
+        for nid, slots in by_node.items():
+            if len(slots) > MAX_LINKS_PER_NODE:           # cluttered: the cluster's pages go first
+                reordered = sorted((ranked[i] for i in slots), key=lambda o: (not prefer(o), -o.score))
+                for i, o in zip(slots, reordered):
+                    ranked[i] = o
+    preferred = ranked + sorted(backup, key=lambda o: -eff(o))
+    backups_of: Dict[int, List[TermLink]] = defaultdict(list)
+    for o in backup:
+        backups_of[o.page.id].append(o)
+    linked_nodes: Set[str] = set()
+
+    def beside(o) -> bool:
+        """Would o sit right next to a link: same paragraph, or a bullet after/before a linked bullet."""
+        if not layout:
+            return False
+        if o.node_id in linked_nodes:
+            return True
+        t_, prev, nxt = layout.get(o.node_id, ("p", None, None))
+        return t_ == "li" and any(n in linked_nodes and layout.get(n, ("p",))[0] == "li" for n in (prev, nxt) if n)
 
     chosen: List[TermLink] = []
     n_commercial = 0
@@ -634,6 +715,9 @@ def select_links(found: List[TermLink], node_order: Dict[str, int], budget: int,
             continue
         if not anchor_ok(t.anchor, t.score):
             continue
+        if ADJACENT_NUDGE > 0 and beside(t) and any(
+                o.score >= t.score - ADJACENT_NUDGE and not beside(o) for o in backups_of.get(t.page.id, ())):
+            continue                         # a comparable mention elsewhere: it gets the link instead
         is_com = getattr(t.page, "page_type", "blog") in page_types.COMMERCIAL
         if is_com and commercial_max is not None and n_commercial >= commercial_max:
             continue
@@ -644,6 +728,7 @@ def select_links(found: List[TermLink], node_order: Dict[str, int], budget: int,
             crowd.add(t.node_id)
         n_commercial += int(is_com)
         chosen.append(t)
+        linked_nodes.add(t.node_id)
         used_pages[t.page.id] = used_pages.get(t.page.id, 0) + 1
         per_node[t.node_id] += 1
         spans_used[t.node_id].append((t.start, t.start + len(t.anchor)))

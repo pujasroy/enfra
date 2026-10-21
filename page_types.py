@@ -1,37 +1,25 @@
 """
-page_types.py
-=============
-What kind of page is each inventory URL? Enfra offers interlinking to every
-client, so this can't be configured by hand per site: it is worked out from
-signals every site already gives, for free:
+page_types.py - what kind of page is each URL (blog, product, docs, junk, ...)?
+================================================================================
 
-  1. the WordPress content type (post, page, or a custom type such as
-     "use_case" / "integration") when the page comes from WordPress,
-  2. the sitemap it was listed in (post-sitemap.xml, product-sitemap.xml, ...),
-  3. words in the URL path (/solutions/, /use-cases/, /integrations/, ...).
+WHERE IT SITS
+  inventory.py and topic_maps.py label every page. The type is shown to Jev and
+  decides whether a page can be linked at all (junk never; company off by default).
 
-Types:
-  blog         articles, news, insights                 linked freely
-  resource     guides, ebooks, case studies, webinars    linked freely
-  docs         help centre, documentation                linked freely
-  glossary     glossary / dictionary entries             linked freely
-  template     templates                                 linked freely
-  page         a site page we can't place more exactly   linked freely (Jev judges)
-  product      product, features, pricing                linked freely
-  solution     solutions, industries, teams              linked freely
-  use_case     use cases                                 linked freely
-  integration  integrations, apps, connectors            linked freely
-  comparison   "X vs Y", alternatives                    linked freely
-  landing      the home page                             linked freely
-  company      about, contact, team, press               off by default
-  junk         login, legal, careers, archives, ...      never a link target
+HOW IT WORKS (no per-client setup - free signals every site gives)
+  1  the WordPress content type (post, page, or a custom type such as "integration")
+  2  the sitemap the URL was listed in (product-sitemap.xml, ...)
+  3  words in the URL path (/solutions/, /use-cases/, /integrations/, ...)
 
-Every page competes on the same terms (Jev's fit, the link budget, crowding,
-one link per page) - a page published to BE linked to must not lose to a quota.
-The type only tells Jev what the page is. A client who wants to limit
-product / solution / use-case / integration / comparison / home links (the
-COMMERCIAL set) can set commercial_max in site_settings.py; there is no cap
-by default.
+TYPES
+  blog, resource, docs, glossary, template, page, product, solution, use_case,
+  integration, comparison, landing  -> linked freely; every page competes on the same terms
+  company   about, contact, team, press             -> off by default
+  junk      login, legal, careers, archives, ...    -> never a link target
+  A client can cap commercial links (product .. landing) with commercial_max in site_settings.py.
+
+MAIN FUNCTIONS
+  classify(url, wp_type, sitemap) -> type     is_junk(url)     label(type)     locale(url)
 """
 from __future__ import annotations
 

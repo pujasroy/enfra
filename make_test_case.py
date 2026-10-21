@@ -1,46 +1,31 @@
 """
-make_test_case.py - turn ANY post into a test page.
+make_test_case.py - turn any real post into a test case (with its editor's links as the answer key).
+=====================================================================================================
 
-A test case is a folder under tests/ with:
-  case.json   which post to refresh, the site URL, where it came from
-  seed.json   every page of the site (the test post with its internal links
-              STRIPPED, plus all other pages: title, URL, meta description)
-  gold.json   the internal links that were stripped - the answer key
+WHAT A TEST CASE IS
+    A folder under tests/ with:
+      case.json   which post, the site, where it came from
+      seed.json   every page of the site: the test post with its internal links STRIPPED,
+                  and every other page (title, URL, meta description, page type)
+      gold.json   the links that were stripped, each with the paragraph it sat in - the
+                  editor's choices, which run_case.py / score_against_gold.py score against
+    No WordPress or server needed: run_case.py serves seed.json in memory.
 
-Then `python3 run_case.py tests/<name>` refreshes the post and scores the
-result against gold.json. No local server needed.
+HOW THE ARTICLE IS FOUND
+    article_body() picks the most specific CMS container holding most of the text, then
+    _strip_furniture() removes what isn't the editor's writing: related-post cards, tables
+    of contents, author/share/subscribe boxes, CTA boxes. Only in-text links count as
+    answers (_editorial: not buttons, not CTA arrows, not heading links).
 
-Ways to make one
-----------------
-1. From a WordPress-style seed file (e.g. Enfra's wp_seed_data.json):
-     python3 make_test_case.py from-seed --seed wp_seed_data.json --post 12 --name enfra-12
-
-2. From any live article + its sitemap (needs internet; run on your laptop).
-   --sitemap may be a URL or a saved .xml file; --html uses a saved copy of the post:
-     python3 make_test_case.py from-url --url https://zapier.com/blog/ai-orchestration/ \\
-         --sitemap https://zapier.com/blog/sitemap.xml --name zapier-ai-orchestration
-   Give the site's ROOT sitemap (or sitemap index): the inventory is every page
-   on the site - blog posts, solution / use-case / integration / product pages,
-   docs - typed by page_types.py, with junk (login, legal, archives) left out.
-   That's how Enfra's clients' sites look to the engine.
-   Options: --selector "article" (CSS selector for the article body),
-            --blog-only --path-prefix /blog/ (old behaviour: only these URLs are linkable)
-
-3. The existing Zapier test, as a case:
-     python3 make_test_case.py legacy-zapier
-
-4. Find good test posts on a site automatically (samples posts from the
-   sitemap, keeps the ones with the most internal links) - or for every site
-   in tests/sites.json at once:
-     python3 make_test_case.py discover --sitemap https://backlinko.com/post-sitemap.xml --name-prefix backlinko
-     python3 make_test_case.py discover-all tests/sites.json
-
-5. Widen an existing case to the whole site (only the new pages are fetched):
-     python3 make_test_case.py add-sitemap tests/zapier-ai-orchestration --sitemap https://zapier.com/sitemap.xml
-
-6. Fetch REAL titles + meta descriptions for every page in a case (slug-guessed
-   titles otherwise). Slow for big sites - polite, cached, resumable:
-     python3 make_test_case.py enrich tests/zapier-ai-orchestration --workers 6
+COMMANDS
+    from-url      a live article + its site's sitemap (the whole site is the inventory):
+                    python3 make_test_case.py from-url --url https://zapier.com/blog/ai-orchestration/ \\
+                        --sitemap https://zapier.com/sitemap.xml --name zapier-ai-orchestration
+    from-seed     a WordPress-style seed file:  --seed site.json --post 12 --name site-12
+    discover      sample a site's posts and keep the ones with the most internal links
+                  (discover-all: every site in tests/sites.json)
+    add-sitemap   widen a case's inventory with more sitemaps (only new pages are fetched)
+    enrich        fetch real titles + meta descriptions for every page (polite, cached)
 """
 from __future__ import annotations
 
@@ -471,47 +456,6 @@ def cmd_discover_all(a):
     print("run them all:  python3 run_case.py --all tests --label <name>")
 
 
-def cmd_from_url(a):
-    html = _fetch(a.url)
-    soup = BeautifulSoup(html, "html.parser")
-    body = soup.select_one(a.selector) if a.selector else (soup.find("article") or soup.find("main") or soup.body)
-    if body is None:
-        sys.exit("couldn't find the article body - pass --selector")
-    title = (soup.find("h1").get_text(" ", strip=True) if soup.find("h1")
-             else (soup.title.get_text(strip=True) if soup.title else a.url))
-    urls = [u for u in _sitemap_urls(a.sitemap) if not a.path_prefix or urlparse(u).path.startswith(a.path_prefix)]
-    urls = list(dict.fromkeys(urls))
-    linkable = {norm(u): u for u in urls}
-    stripped, gold = strip_internal_links(body.decode_contents(), a.url, linkable)
-    seed = [{"id": 1, "title": title, "url": a.url, "status": "publish", "content_raw": stripped}]
-    for i, u in enumerate((u for u in urls if norm(u) != norm(a.url)), start=2):
-        seed.append({"id": i, "title": slug_title(u), "url": u, "status": "publish", "content_raw": "",
-                     "title_source": "slug"})
-    site = f"{urlparse(a.url).scheme}://{urlparse(a.url).netloc}"
-    d = write_case(a.name, seed, 1, gold, site, {"type": "url", "url": a.url, "sitemap": a.sitemap})
-    print(f"  titles are guessed from URL slugs - run `python3 make_test_case.py enrich {d}` for real titles + metas")
-
-
-def cmd_legacy_zapier(a):
-    seed = json.load(open(os.path.join(HERE, "zapier_seed_data.json"), encoding="utf-8"))
-    gold = json.load(open(os.path.join(HERE, "zapier_ground_truth_links.json"), encoding="utf-8"))["original_links"]
-    for p in seed:
-        p["id"] = int(p["id"])
-        if p["id"] == 1:
-            # the stored post was stripped before LINK_STYLE_TAGS cleanup existed:
-            # drop the leftover <u> wrappers now (keep the site's <style> blocks)
-            soup = BeautifulSoup(p["content_raw"], "html.parser")
-            for t in soup.find_all("script"):
-                t.decompose()
-            for u in soup.find_all("u"):
-                u.unwrap()
-            p["content_raw"] = str(soup)
-        if p.get("excerpt") == p.get("title"):
-            p.pop("excerpt")  # slug-derived placeholder, not a real description
-    write_case(a.name, seed, 1, gold, "https://zapier.com",
-               {"type": "legacy", "files": ["zapier_seed_data.json", "zapier_ground_truth_links.json"]})
-
-
 _BLOCKS = ["p", "li", "td", "th", "blockquote", "figcaption", "h1", "h2", "h3", "h4", "h5", "h6", "div", "section"]
 
 
@@ -665,8 +609,6 @@ def main():
     s.add_argument("--sample", type=int, default=30); s.add_argument("--pick", type=int, default=2)
     s.add_argument("--min-links", type=int, default=6); s.add_argument("--workers", type=int, default=6)
     s.set_defaults(fn=cmd_discover_all)
-    s = sub.add_parser("legacy-zapier"); s.add_argument("--name", default="zapier-ai-orchestration")
-    s.set_defaults(fn=cmd_legacy_zapier)
     s = sub.add_parser("add-sitemap", help="widen an existing case's inventory with more sitemaps")
     s.add_argument("case"); s.add_argument("--sitemap", required=True, action="append")
     s.add_argument("--exclude", help="regex on URL path to leave out")

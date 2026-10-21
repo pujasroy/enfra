@@ -49,11 +49,11 @@ def _stub_batch(nodes_and_candidates, all_nodes_in_order=None, return_debug=Fals
     return out
 
 
-stub = types.ModuleType("llm_proposer_minimax")
-stub.propose_edits_for_nodes_batch = _stub_batch
-sys.modules["llm_proposer_minimax"] = stub
+import llm_proposer_minimax  # noqa: E402
+llm_proposer_minimax.propose_edits_for_nodes_batch = _stub_batch   # only the MiniMax call is faked
 
 import pipeline  # noqa: E402
+pipeline.propose_edits_for_nodes_batch = _stub_batch                # in case pipeline was imported earlier
 import link_health  # noqa: E402
 import jev_linker  # noqa: E402
 from inventory import Inventory, Page  # noqa: E402

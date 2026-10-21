@@ -1,24 +1,28 @@
 """
 run_case.py - refresh a test page and score it against its real links, in one go.
+==================================================================================
 
-    python3 run_case.py tests/zapier-ai-orchestration                 # report + score
-    python3 run_case.py tests/zapier-ai-orchestration --label v3      # name this run
-    python3 run_case.py tests/enfra-12 --compare v2 v3                # score earlier runs side by side
-    python3 run_case.py --all tests --label v4                        # every case + a cross-site summary
-    python3 run_case.py --all tests --label v4 --only ahrefs,backlinko
-    python3 run_case.py --sweep v4                                    # best thresholds across all cases, free
+WHERE IT SITS
+  The main testing tool. A test case (tests/<case>/, made by make_test_case.py) holds a
+  real post with its internal links stripped, the site's pages, and the links the
+  editors actually wrote (the answer key). This runs pipeline.py on it and calls
+  score_against_gold.py.
 
-Each run writes into the case folder:
-    report_<label>.html   before/after view (open in a browser)
-    report_<label>.json   everything about the run (edits, Jev picks, costs)
-    report_<label>_score.csv   every real link: hit / miss + why, every extra link
+    python3 run_case.py tests/zapier-ai-orchestration              # report + score
+    python3 run_case.py tests/zapier-ai-orchestration --label v3   # name this run
+    python3 run_case.py tests/enfra-seo-client-reporting --compare v2 v3
+    python3 run_case.py --all tests --label v4                     # every case + summary
+    python3 run_case.py --all tests --label v4 --only backlinko,frase
+    python3 run_case.py --sweep v4                                 # best thresholds, free
 
-No local WordPress server needed: the case's seed.json is served in memory,
-through the same interface the pipeline uses for a real site. It is always a
-dry run - nothing is written anywhere except the case folder.
+WRITES (into the case folder)
+  report_<label>.html        before / after view
+  report_<label>.json        everything about the run (edits, Jev picks, costs)
+  report_<label>_score.csv   every real link: hit / miss and why, every extra link
 
-Needs TYPESAFE_API_KEY (Jev) and MINIMAX_API_KEY (fallback anchors) in the
-environment or in .env. JEV_MOCK=1 runs Jev offline (free, meaningless picks).
+Always a dry run: the case's seed.json is served in memory (CaseWP), nothing is written
+anywhere else. Needs TYPESAFE_API_KEY and MINIMAX_API_KEY (environment or .env);
+JEV_MOCK=1 runs offline (free, meaningless picks).
 """
 from __future__ import annotations
 

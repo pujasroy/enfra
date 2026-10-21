@@ -1,27 +1,30 @@
 """
-webapp/server.py - the interlinking engine as a small web app.
+webapp/server.py - the full interlinking engine as a small web app (FastAPI).
+==============================================================================
 
-    Paste any page's HTML  ->  we find the article body (no nav / sidebar / footer
-    / CTAs), strip its current internal links  ->  BEFORE  ->  run the full
-    engine (inventory from the site's sitemap, term-first Jev linking, fallback,
-    MiniMax anchors, validator, patcher, safety checks)  ->  AFTER.
+WHAT IT DOES
+  Paste any page's HTML -> find the article body (no nav / sidebar / footer / CTAs)
+  -> strip its internal links (BEFORE) -> run pipeline.py with an inventory built from
+  the site's sitemap -> AFTER, with the report. Also serves the topic-map endpoints
+  (/api/maps, from topic_maps.py).
 
-Run locally:
+Run locally (from the repo root):
     pip install -r webapp/requirements.txt
-    uvicorn webapp.server:app --reload --port 8000          (from the repo root)
-    open http://localhost:8000
+    uvicorn webapp.server:app --reload --port 8000     # then open http://localhost:8000
 
-Environment (set these on the server - never in the browser):
-    TYPESAFE_API_KEY   Jev                         (required)
-    MINIMAX_API_KEY    MiniMax, fallback anchors   (required)
-    APP_PASSWORD       optional: testers must enter it once
-    MAX_PAGES_TO_FETCH title + meta fetched for at most this many pages per site
-                       (default 1500; the rest use a title made from the URL)
-    DEMO_MOCK=1        offline demo: fake Jev + no MiniMax (free, picks are meaningless)
+ENVIRONMENT (on the server - never in the browser)
+  TYPESAFE_API_KEY    Jev (required)
+  MINIMAX_API_KEY     MiniMax (required)
+  APP_PASSWORD        optional; testers send it as the X-App-Password header
+  MAX_PAGES_TO_FETCH  titles + metas fetched per site (default 1500)
+  DEMO_MOCK=1         offline demo: fake Jev, no MiniMax (free, meaningless picks)
 
-Everything the engine learns about a site (inventory, page titles, Jev answers,
-section shortlists) is cached on disk, so the second run on the same site is
-much faster and cheaper.
+Everything learned about a site (inventory, titles, Jev answers, shortlists) is cached
+on disk, so a second run on the same site is faster and cheaper.
+
+MAIN NAMES
+  create_job / get_job   POST /api/jobs, GET /api/jobs/{id} (runs in a background thread)
+  PastedSite             the wp_client stand-in for a pasted page
 """
 from __future__ import annotations
 
@@ -60,12 +63,10 @@ from fastapi.responses import FileResponse, JSONResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles      # noqa: E402
 from pydantic import BaseModel                   # noqa: E402
 
-if os.environ.get("DEMO_MOCK") == "1":            # no MiniMax in the offline demo
-    import types
-    _stub = types.ModuleType("llm_proposer_minimax")
-    _stub.propose_edits_for_nodes_batch = lambda nc, all_nodes_in_order=None, return_debug=False: \
-        ([], {}) if return_debug else []
-    sys.modules["llm_proposer_minimax"] = _stub
+if os.environ.get("DEMO_MOCK") == "1":            # no MiniMax calls in the offline demo
+    import llm_proposer_minimax as _mm
+    _mm.propose_edits_for_nodes_batch = lambda nc, all_nodes_in_order=None, return_debug=False: \
+        ([], None, None) if return_debug else []
 
 import make_test_case as mtc                      # noqa: E402
 import page_types                                 # noqa: E402

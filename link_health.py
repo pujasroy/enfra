@@ -1,33 +1,23 @@
 """
-link_health.py
-===============
-Handles the edge case: an EXISTING link in a post now points somewhere
-dead - the target page was deleted, unpublished, or (for an external link)
-the URL 404s / times out. None of the original four operations in
-models.py cover this; they all assume a real, live target exists. This
-file's job is to find those dead links and decide what to do about them -
-entirely with deterministic checks, no LLM involved, because "is this URL
-still alive" is a factual question code can just answer directly.
+link_health.py - step 3: find dead internal links and decide the fix, without an LLM.
+======================================================================================
 
-Two kinds of links need two different checks:
-  - INTERNAL links that are current posts in the inventory: alive, no
-    request needed. Any other http(s) link - internal non-post pages
-    (/pricing, /contact) or external sites - gets a real HTTP request, and
-    only a 404/410 counts as dead. "#section" anchors, mailto: and tel:
-    links are never checked or touched.
-    Needs network access - same caveat as candidates.py's embedding
-    download: this will work fine on a normal machine, not inside a
-    network-restricted sandbox.
+WHERE IT SITS
+  pipeline.py checks every node first; nodes with a dead link always go through Jev,
+  whose pick becomes the replacement.
 
-The decision this file feeds into pipeline.py:
-  - Dead link + a good replacement candidate exists -> propose URL_REPLACE
-    (same as any other stale-link fix, just triggered by dead-link
-    detection instead of by "this could be fresher").
-  - Dead link + NO good replacement -> propose REMOVE_LINK (unwrap the
-    <a>, keep the plain text).
-Both decisions are made directly in code here - not asked of the LLM -
-because once we know a link is dead, "replace if possible, else remove"
-isn't a judgment call, it's just a rule.
+WHAT COUNTS AS DEAD
+  An internal link that is a current inventory page is alive (no request needed).
+  Other http(s) internal links get a real request; only 404 / 410 counts as dead.
+  External links, "#section", mailto: and tel: are never checked or touched.
+
+THE RULE (code, not judgment)
+  dead + Jev found a page   -> URL_REPLACE (same words, new target)
+  dead + no page            -> REMOVE_LINK (unwrap the <a>, keep the words)
+
+MAIN FUNCTIONS
+  find_broken_links(node, wp, site_domain) -> dead ExistingLinks
+  build_fix_for_broken_link(node, link, candidates) -> LinkProposal
 """
 
 from __future__ import annotations

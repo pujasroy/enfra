@@ -1,36 +1,44 @@
 """
-jev_linker.py
-=============
-Per-node candidate selection with TypeSafe's Jev. Replaces the embedding
-(MiniLM) retrieval in candidates.py. No embeddings, no page summaries:
-pages are represented by title + meta description from inventory.py.
+jev_linker.py - step 4: decide which page each paragraph links to, using Jev.
+=============================================================================
 
-For one post refresh:
+WHERE IT SITS
+  pipeline.py calls select_targets() once per post. It returns one NodeDecision per
+  node: term links (phrase -> page), or a fallback page for MiniMax, or nothing.
+  Pages are only ever title + meta description (inventory.py) - no embeddings.
 
-  Stage 1  per SECTION (each H2 starts one; text before the first H2 is the
-           intro): section text vs the whole inventory, in groups of <=250
-           pages, one Choice per group. Keep the top pages of each group
-           -> ~150-page section shortlist.
-           CACHED per section. On the next refresh, if the section's text is
-           unchanged we keep its shortlist BUT re-check every page added or
-           edited since (one Noul each against that section) and drop
-           removed pages - so a newly published better page is never missed.
-           Small sites (<=254 pages) skip Stage 1: the whole inventory is
-           the shortlist.
-  Stage 2  per NODE: one Choice over the section shortlist -> top ~10.
-  Stage 3  per NODE: one Noul per finalist (absolute relevance, title +
-           meta) + one Choice over finalists + "none" -> the pick.
+TWO ROUTES
+  A  TERM LINKS (first, for every paragraph) - term_linker.py
+       find page terms verbatim in the text -> Jev judges which page each term
+       should link -> select_links picks the best set for the whole post
+       (one link per page, first mention, link budget, placement nudges).
+       With TOPIC_PIPELINE=1, topic_engine.topic_order then moves a subtopic's
+       first plain mention to its introduction page.
+  B  FALLBACK (paragraphs no term covered, and any paragraph with a dead link)
+       Stage 1  per SECTION (each H2 starts one; before the first H2 = the intro):
+                section text vs the whole inventory, groups of <=250 pages, one
+                Choice per group -> a shortlist. Cached per section; on the next
+                refresh, pages added or edited since are re-checked (one Noul each)
+                and removed pages dropped, so a new better page is never missed.
+                Small sites skip Stage 1: the whole inventory is the shortlist.
+       Stage 2  per PARAGRAPH: one Choice over the shortlist -> top ~10.
+       Stage 3  per PARAGRAPH: one Noul per finalist (yes/no relevance) + one Choice
+                over finalists + "none" -> the pick.
+       A fallback link needs relevance >= FALLBACK_MIN and may use at most
+       FALLBACK_SHARE of the link budget. MiniMax later writes its anchor.
 
-Nodes considered: every parsed node except headings and CTAs (intros are
-included), plus any node with a dead existing link so link_health can
-repair it from Jev's pick.
+JEV'S THREE ANSWER TYPES (all in JevClient)
+  Choice  pick one option, with a probability per option
+  Noul    yes/no, as a score 0-1
+  Score   a rubric score (used by the topic tools)
+  Every answer is cached by exact request (jev_answer_cache.json), so re-running an
+  unchanged post costs nothing. Price: ~$0.042 per million input tokens.
 
-What goes to MiniMax afterwards: the pick (plus up to 2 other pages Jev
-rated "keep") for each node where Jev found something. Nodes where Jev says
-"none" never reach MiniMax.
-
-Every Jev answer is also cached by exact request content
-(jev_answer_cache.json), so re-running an unchanged post costs nothing.
+MAIN NAMES
+  select_targets(parsed, post_id, inv, site_key, ...) -> ({node_id: NodeDecision}, JevStats)
+  NodeDecision    target / targets / term_links / source ("term" | "fallback") / requires_review
+  JevStats        calls, tokens, cost and timings per stage
+  is_linkable(node), build_sections(nodes), section_shortlist(...), assign_targets(...)
 
 Settings (env vars):
   JEV_MODEL                 jev-latest          pin e.g. jev-1.13.0 in prod
@@ -57,9 +65,6 @@ Settings (env vars):
   JEV_LINK_HEADINGS         0                   1 = H3-H6 headings may get term links too
   CROWD...                  see term_linker.py  crowded spots are skipped by term AND fallback links
 
-Term-first linking (term_linker.py) runs FIRST for every paragraph. The
-staged flow below is the FALLBACK for paragraphs no term link covered, and
-always runs for paragraphs with a dead link (to find a replacement).
   JEV_DELTA_KEEP            0.50                Noul needed to add a new page to a cached shortlist
   JEV_META_IN_STAGE1/2      0 / 0               send metas in Stages 1-2 too (costs more)
 """
@@ -77,6 +82,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from inventory import Inventory, Page
 import term_linker
+import topic_engine
 import page_types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -169,14 +175,18 @@ class NodeDecision:
 
 @dataclass
 class JevStats:
-    tokens: Dict[str, int] = field(default_factory=lambda: {"terms": 0, "stage1": 0, "delta": 0, "stage2": 0, "stage3": 0})
-    calls: Dict[str, int] = field(default_factory=lambda: {"terms": 0, "stage1": 0, "delta": 0, "stage2": 0, "stage3": 0})
+    tokens: Dict[str, int] = field(default_factory=lambda: {"terms": 0, "stage1": 0, "delta": 0, "stage2": 0, "stage3": 0,
+                                                            "topics": 0, "roles": 0, "sort": 0})
+    calls: Dict[str, int] = field(default_factory=lambda: {"terms": 0, "stage1": 0, "delta": 0, "stage2": 0, "stage3": 0,
+                                                           "topics": 0, "roles": 0, "sort": 0})
     term_links: int = 0
     terms_judged: int = 0
     fallback_links: int = 0
     link_budget: int = 0
     crowd_moved: int = 0                # links moved off a crowded spot to a later mention
     crowd_dropped: int = 0              # pages left out because every mention sat in a crowded spot
+    topic_note: str = ""                # TOPIC_PIPELINE: map, cluster, candidates
+    topic_moved: int = 0                # first mentions moved to the topic's introduction page
     cached_answers: int = 0
     sections_full: int = 0
     sections_reused: int = 0
@@ -204,7 +214,7 @@ class JevStats:
     def lines(self) -> List[str]:
         mode = "MOCK (word overlap, not real Jev)" if self.mock else f"Jev {JEV_MODEL}"
         out = [f"mode: {mode}"]
-        for st in ("terms", "stage1", "delta", "stage2", "stage3"):
+        for st in ("terms", "stage1", "delta", "stage2", "stage3", "topics", "roles", "sort"):
             if self.calls[st]:
                 out.append(f"{st:<7} {self.calls[st]:>4} calls  {self.tokens[st]:>10,} tokens  "
                            f"${self.tokens[st] / 1e6 * PRICE_PER_M:.4f}")
@@ -212,6 +222,8 @@ class JevStats:
                    f"${self.cost:.4f}   ({self.cached_answers} answers from cache, free)")
         out.append(f"links: {self.term_links} term links ({self.terms_judged} terms judged) + "
                    f"{self.fallback_links} fallback picks, budget {self.link_budget}")
+        if self.topic_note:
+            out.append(f"topics: {self.topic_note}; {self.topic_moved} first mentions moved to the topic's introduction")
         if self.crowd_moved or self.crowd_dropped:
             out.append(f"crowding: {self.crowd_moved} links moved to a less busy mention, "
                        f"{self.crowd_dropped} pages skipped (every mention was in a crowded spot)")
@@ -761,11 +773,24 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
                 return found
 
             found = [t for ts in pool.map(do_terms, linkable) for t in ts]
+            # TOPIC_PIPELINE: the site's topic map (built once per site)
+            st = None
+            if topic_engine.ON and self_page is not None:
+                try:
+                    st = topic_engine.load(inv, self_page.url, jev, say=say)
+                except Exception as exc:              # no map: the old pipeline, with a note
+                    say(f"topic map unavailable ({type(exc).__name__}: {exc}) - using section shortlists")
+                if st is not None:
+                    stats.topic_moved = topic_engine.topic_order(found, st, order, inv)
+                    n_intro = sum(1 for r in st.role.values() if r == "intro")
+                    stats.topic_note = (f"map {st.map['host']} ({len(st.broad)} broad topics, {len(st.topics)} subtopics, "
+                                        f"{n_intro} introduction pages)")
             crowd = term_linker.Crowding(parsed.nodes)
             opening, intro = term_linker.post_layout([n for n in parsed.nodes if is_linkable(n, LINK_HEADINGS)
                                                       or n.tag_name in HEADING_TAGS])
             chosen = term_linker.select_links(found, order, budget, links_per_page=LINKS_PER_PAGE,
-                                              crowd=crowd, commercial_max=com_max, opening=opening, intro=intro)
+                                              crowd=crowd, commercial_max=com_max, opening=opening, intro=intro,
+                                              layout=term_linker.block_layout(parsed.nodes))
             placed = {t.page.id for t in chosen}
             bumped = {pid for _, pid in crowd.skipped}
             stats.crowd_moved = len(bumped & placed)
@@ -794,12 +819,38 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
 
             # ---------------- 2. fallback (Stages 1-3)
             room = budget - len(chosen)
-            fb_cap = int(budget * FALLBACK_SHARE) if FALLBACK else 0
+            meaning = st is not None and topic_engine.MEANING
+            fb_share, fb_min = (topic_engine.MEANING_SHARE, topic_engine.MEANING_MIN) if meaning \
+                else (FALLBACK_SHARE, FALLBACK_MIN)
+            fb_cap = int(budget * fb_share) if FALLBACK else 0
             fb_nodes = [n for n in parsed.nodes if n.node_id in force]
             if FALLBACK and room > 0 and fb_cap > 0:
                 fb_nodes += [n for n in linkable if n.node_id not in decisions and n.node_id not in force]
             fb: Dict[str, NodeDecision] = {}
-            if fb_nodes:
+            if fb_nodes and meaning:
+                # by meaning: candidates from the topics each paragraph discusses, inside the
+                # post's broad cluster - instead of section shortlists over the whole site
+                say(f"meaning: rating {len(st.topics) + len(st.broad)} topics against the post, "
+                    f"{len(sections)} sections and {len(fb_nodes)} paragraphs")
+                prof = topic_engine.profile(jev, st, post_title, parsed.nodes, sections, [n.node_id for n in fb_nodes])
+                cluster = topic_engine.post_cluster(st, prof)
+                cands = {n.node_id: topic_engine.meaning_candidates(st, prof, n.node_id, sec_of[n.node_id], cluster,
+                                                                    blocked) for n in fb_nodes}
+                stats.shortlists = {nid: c for nid, c in cands.items()}
+                stats.topic_note = (f"map {st.map['host']} ({len(st.broad)} broad topics, {len(st.topics)} subtopics, "
+                                    f"{st.coverage:.0%} of pages placed); post cluster: "
+                                    + (", ".join(st.broad[b] for b in sorted(cluster)) or "none")
+                                    + f"; {sum(1 for c in cands.values() if c)} of {len(cands)} paragraphs have meaning candidates")
+                say(stats.topic_note)
+
+                def do_node(n):
+                    sec = sections[sec_of[n.node_id]]
+                    state = {"article_title": post_title, "paragraph": n.text,
+                             "surrounding_text": _context(n, sec["nodes"])}
+                    d = _stage3(jev, state, cands[n.node_id], inv, n.node_id)
+                    d.section = sec_of[n.node_id]
+                    return n.node_id, d
+            elif fb_nodes:
                 need = sorted({sec_of[n.node_id] for n in fb_nodes})
                 say(f"fallback: {len(fb_nodes)} paragraphs, {len(need)} sections")
 
@@ -823,6 +874,7 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
                     d = _stage3(jev, state, finalists, inv, n.node_id)
                     d.section = sec_of[n.node_id]
                     return n.node_id, d
+            if fb_nodes:
 
                 fb = dict(pool.map(do_node, fb_nodes))
                 assign_targets(fb, inv, already_used=used)
@@ -832,7 +884,7 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
                 keep_ids = [nid for nid in fb if nid in force]
                 strong = sorted((d for nid, d in fb.items() if nid not in force and d.target is not None
                                  and not d.requires_review
-                                 and d.relevance.get(d.target.id, 0) >= FALLBACK_MIN),
+                                 and d.relevance.get(d.target.id, 0) >= fb_min),
                                 key=lambda d: -d.relevance[d.target.id])
                 # crowded spot -> skip it and take the next strong paragraph instead
                 take = max(0, min(room, fb_cap))
