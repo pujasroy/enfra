@@ -1,11 +1,29 @@
-# One-click deploy on Render (render.com -> New -> Blueprint -> pick this repo)
+# Render (render.com -> New -> Blueprint -> pick this repo). Two separate free services:
+#
+#   topic-maps     map_app/: the topical-map app on its own - enter any website, get its map.
+#                  Netlify serves map_app/web/ and forwards /api/* here - keep the name, the URL
+#                  is in map_app/web/netlify.toml.
+#   interlinking   interlinking_app/: the topical map + interlinking app - paste a post + the
+#                  site's domain -> where it fits in the map -> before / after with cluster links
+#                  and paragraph matches
+# Both build the same Dockerfile (top folder); APP_DIR says which folder's server.py to run.
+#
+# topic-maps is on the FREE plan: it sleeps after ~15 min unused and forgets its maps and running
+# jobs when it restarts (its page waits for it to wake and offers to rebuild a map).
+# interlinking is on the paid STARTER plan (~$7/month) with a 1 GB disk (~$0.25/month) at /data:
+# it never sleeps, and everything it learns - each site's pages and titles, topical maps, every Jev
+# and MiniMax answer, saved runs - is kept on the disk (ENGINE_DATA=/data, see core/data_dir.py),
+# so a site is paid for once, for every user, across restarts and deploys. With a disk, a deploy
+# has a short gap (under a minute) while the new version starts.
 services:
   - type: web
-    name: internal-link-refresh
+    name: topic-maps
     runtime: docker
-    plan: free               # 'starter' (paid) stays awake and keeps its caches
+    plan: free
     healthCheckPath: /api/config
     envVars:
+      - key: APP_DIR
+        value: map_app
       - key: TYPESAFE_API_KEY
         sync: false          # you paste the value in Render's dashboard
       - key: MINIMAX_API_KEY
@@ -15,15 +33,20 @@ services:
       - key: MAX_PAGES_TO_FETCH
         value: "1500"
 
-  # The topic-map app on its own (enter a website, get its map). Netlify's map_web/ forwards /api here.
   - type: web
-    name: topic-maps
+    name: interlinking
     runtime: docker
-    plan: free               # sleeps after ~15 min unused; saved maps are wiped when it sleeps or restarts
+    plan: starter            # paid: never sleeps, and can have a disk
     healthCheckPath: /api/config
+    disk:
+      name: data
+      mountPath: /data
+      sizeGB: 1
     envVars:
-      - key: APP_MODULE
-        value: webapp.map_server:app
+      - key: APP_DIR
+        value: interlinking_app
+      - key: ENGINE_DATA     # caches, maps, page titles, runs -> the disk
+        value: /data
       - key: TYPESAFE_API_KEY
         sync: false
       - key: MINIMAX_API_KEY

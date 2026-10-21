@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Internal link refresh</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600;700&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+  <!-- Screen 1: paste the post -->
+  <main id="screen-input" class="input-screen">
+    <div class="input-col">
+      <h1>Refresh a post's internal links</h1>
+      <p class="lede">Paste a post's HTML and the site it's published on. You'll see where the post sits in the
+        site's topical map, then the post linked to its own topic cluster and to any other page it mentions.</p>
+
+      <form id="form" novalidate>
+        <label class="field">
+          <span class="field-label">Post HTML</span>
+          <textarea id="html" rows="14" spellcheck="false"
+            placeholder="Open the post in your browser, choose View Page Source, select all, copy, and paste it here."></textarea>
+        </label>
+
+        <div class="row">
+          <label class="field grow">
+            <span class="field-label">Site domain</span>
+            <input id="domain" type="text" inputmode="url" autocapitalize="off" spellcheck="false" placeholder="example.com">
+          </label>
+        </div>
+
+        <details class="more">
+          <summary>Post URL and sitemap</summary>
+          <label class="field">
+            <span class="field-label">Post URL <span class="hint">optional - read from the HTML when it has a canonical link</span></span>
+            <input id="page_url" type="url" placeholder="https://example.com/blog/your-post/">
+          </label>
+          <label class="field">
+            <span class="field-label">Sitemap URL <span class="hint">only if the site's sitemap isn't found on its own</span></span>
+            <input id="sitemap_url" type="url" placeholder="https://example.com/sitemap_index.xml">
+          </label>
+        </details>
+
+        <label class="field" id="pw-field" hidden>
+          <span class="field-label">Password</span>
+          <input id="password" type="password" autocomplete="current-password">
+        </label>
+
+        <p id="form-error" class="form-error" role="alert" hidden></p>
+        <div class="actions">
+          <button type="submit" class="primary" id="go">Refresh links</button>
+          <span id="mock-note" class="hint" hidden>Demo mode: picks are simulated, nothing is charged.</span>
+          <span id="wake-note" class="hint" role="status" hidden>Waking the server up - after it's been idle this takes up to a minute…</span>
+        </div>
+      </form>
+    </div>
+  </main>
+
+  <!-- Screen 2 -->
+  <div id="screen-compare" class="compare-screen" hidden>
+    <header class="topbar">
+      <div class="post-id">
+        <span class="post-title" id="post-title">Your post</span>
+        <a class="post-url" id="post-url" target="_blank" rel="noopener"></a>
+      </div>
+      <div class="topbar-actions">
+        <button class="ghost" id="copy" hidden>Copy refreshed HTML</button>
+        <button class="ghost" id="restart">Start over</button>
+      </div>
+    </header>
+
+    <!-- Part 1: where the post fits -->
+    <section class="map-screen" aria-labelledby="map-h">
+      <div class="part-head">
+        <h2 id="map-h"><span class="part-no">1</span> Where your post fits in the topical map</h2>
+        <p class="part-sub" id="map-sub">Reading the site…</p>
+      </div>
+
+      <div class="progress-card" id="progress">
+        <ol class="steps" id="steps">
+          <li data-step="content">Find the article content</li>
+          <li data-step="sitemap">Read the site's pages from its sitemap</li>
+          <li data-step="titles">Read page titles and descriptions</li>
+          <li data-step="map">Load the site's topical map (built once per site)</li>
+          <li data-step="linking">Place the post in the map and link it</li>
+        </ol>
+        <p class="stage" id="stage" aria-live="polite"></p>
+        <pre class="log" id="log" aria-hidden="true"></pre>
+      </div>
+      <div class="error-box" id="error-box" role="alert" hidden></div>
+
+      <div class="maps" id="maps" hidden>
+        <figure class="map-card">
+          <figcaption>
+            <b>Current map</b>
+            <span id="map-before-sub"></span>
+          </figcaption>
+          <svg id="map-before" role="img" aria-label="The site's topical map before the post"></svg>
+          <div class="map-legend"><span>Each circle is a subtopic, sized by its pages, inside its broad topic. Hover for details.</span></div>
+        </figure>
+        <figure class="map-card">
+          <figcaption>
+            <b>With your post</b>
+            <span id="map-after-sub">Placing the post…</span>
+            <button class="link-btn" id="zoom-toggle" hidden>Show the whole map</button>
+          </figcaption>
+          <svg id="map-after" role="img" aria-label="The site's topical map with the post placed"></svg>
+          <div class="map-legend">
+            <span><i class="lg lg-post"></i> your post</span>
+            <span><i class="lg lg-home"></i> its subtopic</span>
+            <span><i class="lg lg-new"></i> new subtopic</span>
+          </div>
+          <div class="map-wait" id="map-after-wait"><div class="spinner" aria-hidden="true"></div></div>
+        </figure>
+      </div>
+
+      <div class="cluster-card" id="cluster" hidden>
+        <div class="cluster-head">
+          <h3 id="cluster-h">Your post's cluster</h3>
+          <p class="cluster-sub" id="cluster-sub"></p>
+        </div>
+        <ul class="cluster-list" id="cluster-list"></ul>
+        <details class="cluster-more" id="cluster-more" hidden>
+          <summary id="cluster-more-summary">Other pages in the cluster</summary>
+          <ul class="cluster-list" id="cluster-skipped"></ul>
+        </details>
+      </div>
+
+      <a class="scroll-cue" id="scroll-cue" href="#compare-h" hidden>See the links in the post <span aria-hidden="true">↓</span></a>
+    </section>
+
+    <!-- Part 2: before / after -->
+    <section class="compare-part" aria-labelledby="compare-h">
+      <div class="part-head">
+        <h2 id="compare-h"><span class="part-no">2</span> The post before and after</h2>
+        <div class="legend">
+          <span><i class="sw sw-cluster"></i> Cluster link: the post's own topic cluster</span>
+          <span><i class="sw sw-para"></i> Paragraph match: any other page a paragraph mentions</span>
+          <label class="sync" id="sync-wrap" hidden><input type="checkbox" id="sync" checked> Scroll both together</label>
+        </div>
+      </div>
+      <div class="panes">
+        <section class="pane" aria-labelledby="before-h">
+          <div class="pane-head">
+            <h3 id="before-h">Before</h3>
+            <p class="pane-sub" id="before-sub">Finding the article…</p>
+          </div>
+          <div class="pane-body">
+            <div class="placeholder" id="before-wait">
+              <div class="spinner" aria-hidden="true"></div>
+              <p>Reading the page and the site's sitemap</p>
+            </div>
+            <iframe id="before-frame" title="Post before the refresh" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" hidden></iframe>
+          </div>
+        </section>
+
+        <section class="pane pane-after" aria-labelledby="after-h">
+          <div class="pane-head">
+            <h3 id="after-h">After</h3>
+            <p class="pane-sub" id="after-sub">Linking, please wait</p>
+          </div>
+          <div class="pane-body">
+            <div class="placeholder" id="after-wait">
+              <div class="spinner" aria-hidden="true"></div>
+              <p id="after-wait-text">Waiting for the map</p>
+            </div>
+            <iframe id="after-frame" title="Post after the refresh" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" hidden></iframe>
+          </div>
+        </section>
+      </div>
+
+      <section class="results" id="results" hidden>
+        <div class="summary" id="summary"></div>
+        <div class="edit-groups">
+          <details class="edits" open>
+            <summary id="edits-cluster-summary"><i class="sw sw-cluster"></i> Cluster links</summary>
+            <p class="hint edits-hint">The post linked to the pages of its own topic cluster. Click one to find it in the After pane.</p>
+            <ol id="edits-cluster"></ol>
+          </details>
+          <details class="edits" open>
+            <summary id="edits-para-summary"><i class="sw sw-para"></i> Paragraph matches</summary>
+            <p class="hint edits-hint">Pages outside the cluster that a paragraph names (keyword match) or is about (intent match).</p>
+            <ol id="edits-para"></ol>
+          </details>
+        </div>
+      </section>
+    </section>
+  </div>
+
+  <script src="/static/d3.min.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

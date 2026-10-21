@@ -10,12 +10,43 @@ every proposal, applies only the ones that pass to exactly those nodes, and chec
 result again before anything is written. Images, embeds, other paragraphs and external
 links come out byte-identical.
 
+**What a refresh is for:** when a new post of a cluster is published and the user refreshes an
+older post, the older post should link the new one, and its hub. Wiring hubs and spokes
+together is the core job (section 4). Phrase and intent matching per paragraph covers
+everything outside the cluster. Only the post the user refreshes is ever edited.
+
 Two models, two jobs:
 
 | Model | Job | Why this model |
 |---|---|---|
 | **Jev** (TypeSafe) | *Decides*: which page a phrase or paragraph should link to | Cheap (~$0.042 per million input tokens), answers as probabilities and scores we can put thresholds on |
 | **MiniMax** | *Writes*: anchor text for the few fallback links, and topic names for topic maps | Good at language; used as little as possible |
+
+---
+
+## 0. Folders
+
+```
+interlinking_engine/
+├── core/               code both apps share (one copy - a fix here reaches both)
+│     jev_client.py        the Jev client, its answer cache and cost counter
+│     site_pages.py        reading a site: sitemap, a post's article, its internal links
+│     parser.py, models.py, page_types.py, sitemap_source.py, llm_proposer_minimax.py,
+│     data_dir.py          where caches and .env live (this top folder)
+├── map_app/            APP 1 - the topical map on its own   (Render: topic-maps, + Netlify)
+│     server.py            its server
+│     web/                 its page: index.html, app.js, style.css, netlify.toml
+│     topic_maps.py        the map logic (the interlinking app uses it too)
+├── interlinking_app/   APP 2 - topical map + interlinking   (Render: interlinking)
+│     server.py, static/   its server and page
+│     pipeline.py ...      the linking engine (sections 1-4 below)
+│     run_case.py ...      test tools, tests/, TESTING.md
+├── Dockerfile, render.yaml, requirements.txt    one image; APP_DIR picks the app
+└── .env, inventory/, maps/, runs/, *_cache.json  your keys and data (git-ignored)
+```
+Each app folder has its own README. Run scripts and tests from inside the app's folder
+(`cd interlinking_app && python3 run_case.py ...`); every file there starts with `import _paths`,
+which lets it find `core/` (and, for the interlinking app, `map_app/`).
 
 ---
 
@@ -35,12 +66,15 @@ Entry point: `pipeline.refresh_internal_links(post_id, wp, dry_run=True)`.
     │
  4 jev_linker.py ──────── which page does each node link to?
     │    ├─ A. term links (term_linker.py)  phrase in the text → page that explains it
-    │    │      └─ optional: topic order (topic_engine.py, TOPIC_PIPELINE=1)
+    │    │      └─ topic order (topic_engine.py)            ┐ with the site's topic map
+    │    ├─ C. cluster links (cluster_linker.py)  hub + spokes ┘ (TOPIC_PIPELINE=1)
     │    └─ B. fallback (Stages 1–3)        no phrase matched, but Jev is very sure
     │
  5 proposals ──────────── term links → INJECTION edits (anchor = the phrase, no LLM)
     │                     dead links → URL_REPLACE or REMOVE_LINK (no LLM)
     │                     fallback   → llm_proposer_minimax.py writes the anchor
+    │                     cluster page no phrase names → MiniMax must link it there,
+    │                                  rewording ≤6 words if needed (always reviewed)
     │
  6 validator.py ───────── accept / reject each proposal with plain code
  7 patcher.py ─────────── apply accepted edits to those nodes only
@@ -172,7 +206,25 @@ A **topical map** groups a site's pages into broad topics and subtopics.
 **Scoring a page** against the map: Jev rates every topic 0–3 against the whole page, each
 section and each paragraph (~$0.02–0.10 per page).
 
-**How the engine uses it – topic order** (`TOPIC_PIPELINE=1`, post level only): after term
+**Keeping the map current** (`topic_maps.place_pages`, runs at the start of every refresh):
+pages published after the map was built are placed without a rebuild.
+1. **Jev places** each new page the same way the build did: broad topic, then subtopic, with "none" allowed
+2. only if **nothing fits**, MiniMax proposes a new subtopic (told the existing ones, so it doesn't duplicate)
+3. **Jev re-checks** the older pages of that broad topic against the new subtopic, so they join it too
+
+Over `TOPIC_PLACE_MAX` (300) new pages, the engine asks for a rebuild instead.
+
+**Hub and spokes** (`cluster_linker.py`, `TOPIC_PIPELINE=1`): the post's subtopic(s) are its
+cluster; the subtopic's intro page is the **hub**, the rest are **spokes**.
+1. Jev rates each cluster page: "is it closely related to this article?" (one yes/no each)
+2. a spoke post links its hub (fit ≥ 0.40) and up to 4 close spokes (fit ≥ 0.60);
+   the hub post links up to 8 spokes. Pages the post already links count as done.
+3. each missing one is linked on a phrase Jev already scored for it in the term step (a
+   cluster page needs only 0.40 there); if no phrase names it, Jev picks the paragraph where it
+   fits best and **MiniMax must link it there**, rewording up to 6 words if needed
+   (GENERATED_INJECTION, always marked for human review). Crowding still applies.
+
+**Topic order** (`TOPIC_PIPELINE=1`, post level only): after term
 links are chosen, walk them in reading order; the first plain multi-word mention of a
 subtopic ("content refresh") links that subtopic's **intro page** (the pillar), if Jev rated
 it a fair fit for the phrase (≥ `TOPIC_INTRO_MIN`, 0.40). Later mentions keep the deeper
@@ -187,6 +239,7 @@ pages; a specific phrase ("content refresh checklist") keeps the page it names.
 | Topic candidates instead of section shortlists (`TOPIC_MEANING=1`) | editor's page found 10% vs 70% | off |
 | Placement nudges | bullet links 42 → 34, two links in one paragraph 20 → 8, exact spot 53 → 56, recall and precision unchanged | **on** |
 | Topic order | being measured (`replay_topics.py`) | off until measured |
+| Hub and spokes | being measured (`run_new_posts.py`) | off until measured |
 
 The map is also a standalone web app (section 6).
 
@@ -195,10 +248,10 @@ The map is also a standalone web app (section 6).
 ## 5. Testing
 
 A **test case** is a real published post with its internal links stripped; the editors'
-original links are the answer key. Full guide: [TESTING.md](TESTING.md).
+original links are the answer key. Full guide: [interlinking_app/TESTING.md](interlinking_app/TESTING.md).
 
 ```bash
-set -a; source .env; set +a                                 # TYPESAFE_API_KEY, MINIMAX_API_KEY
+cd interlinking_app                                         # the keys come from ../.env
 python3 run_case.py --all tests --label base                # every case + a summary
 TOPIC_PIPELINE=1 python3 run_case.py --all tests --label topics
 python3 run_case.py --sweep base                            # threshold sweep from saved scores, free
@@ -211,20 +264,34 @@ python3 -m unittest                                         # offline unit tests
 | `run_case.py` | run the pipeline on a case (always a dry run) and score it |
 | `score_against_gold.py` | recall, precision, placement, anchor match, miss reasons; **true precision** from your good/bad labels |
 | `replay_topics.py` | topic order vs. today, from saved runs (free) |
+| `run_new_posts.py` | **the core test:** pretends the post's cluster pages were just published, refreshes the post, checks they get placed back in the map and linked |
 | `topic_experiment.py`, `build_topic_map.py` | the original topic test and its viewer (`topic_map/`) |
 
 ---
 
 ## 6. Web apps and deploy
 
-| App | Run locally | What it is |
-|---|---|---|
-| `webapp/server.py` | `uvicorn webapp.server:app --port 8000` | paste a page's HTML → full engine → before / after |
-| `webapp/map_server.py` | `uvicorn webapp.map_server:app --port 8001` | enter any site → its topical map; score any page |
+| App | Folder | Run locally | What it is |
+|---|---|---|---|
+| Topical map | `map_app/` | `cd map_app && uvicorn server:app --port 8001` | enter any site → its topical map; score any page |
+| Topical map + interlinking | `interlinking_app/` | `cd interlinking_app && uvicorn server:app --port 8000` | paste a post's HTML + the site's domain → where it fits in the topical map → before / after, cluster links vs paragraph matches |
 
-Deployed: the map API on **Render** (free plan, `render.yaml`, `Dockerfile`; maps are lost
-when the free server sleeps) and the static page `map_web/` on **Netlify**, which forwards
-`/api/*` to Render (`map_web/netlify.toml`). Netlify needs no environment variables.
+Deployed as **two separate Render services** (free plan, `render.yaml`, one `Dockerfile`; the
+`APP_DIR` setting picks the folder):
+- **topic-maps** (`APP_DIR=map_app`): the topical-map app on its own. Its page `map_app/web/` is
+  also on **Netlify** (Base directory `map_app/web`), which forwards `/api/*` to this service
+  (`map_app/web/netlify.toml`). Netlify needs no environment variables.
+- **interlinking** (`APP_DIR=interlinking_app`): the topical map + interlinking app. Paid **Starter**
+  instance (~$7/month) with a 1 GB disk at `/data` (~$0.25/month) and `ENGINE_DATA=/data`: it never
+  sleeps and keeps every site's pages, maps and Jev / MiniMax answers on the disk, so a site is paid
+  for once - for every user, across restarts and deploys.
+
+The free **topic-maps** server sleeps after ~15 idle minutes and forgets saved maps and running
+jobs when it restarts (sleep, redeploy). Both pages are built for that: requests are retried while it wakes
+("Waking the server up…"), status checks ride out short drops ("Reconnecting…"), a job lost to
+a restart says so and offers **Try again** with the same input, and an old map link explains
+that the map needs building again. To stop one from sleeping, ping its `/api/config` every 10
+minutes (e.g. a free UptimeRobot monitor); the free 750 hours a month cover one always-on service.
 
 Keys live in `.env` locally (git-ignored) or in Render's environment settings – never in
 the browser code: `TYPESAFE_API_KEY`, `MINIMAX_API_KEY`, optional `APP_PASSWORD` (sent as the
@@ -234,31 +301,35 @@ the browser code: `TYPESAFE_API_KEY`, `MINIMAX_API_KEY`, optional `APP_PASSWORD`
 
 ## 7. Files
 
-| File | Role |
-|---|---|
-| `pipeline.py` | the whole refresh for one post (entry point) |
-| `parser.py` | HTML → nodes |
-| `models.py` | shared data shapes (`LinkableNode`, `LinkProposal`, `ValidatedEdit`, …) |
-| `inventory.py` | the site's pages, delta-synced |
-| `wp_client.py` | the only file that talks to WordPress |
-| `sitemap_source.py` | pages from sitemaps (non-WordPress sites) |
-| `page_types.py` | page type per URL |
-| `site_settings.py` | per-client switches |
-| `site_anchors.py` | the site's existing anchor → page links |
-| `link_health.py` | dead-link detection and fix |
-| `jev_linker.py` | Jev client + target selection (term route + fallback stages) |
-| `term_linker.py` | term index, matching, selection, placement nudges, crowding |
-| `topic_engine.py` | topic order inside the engine |
-| `topic_maps.py` | build / score topical maps (+ API routes) |
-| `llm_proposer_minimax.py` | MiniMax anchors for fallback links |
-| `validator.py` | deterministic accept / reject |
-| `patcher.py` | apply edits to the tree |
-| `render_report.py` | before / after HTML report |
-| `run_case.py`, `make_test_case.py`, `score_against_gold.py`, `replay_topics.py` | testing |
-| `topic_experiment.py`, `build_topic_map.py`, `topic_map/`, `topic_test/` | the topic research |
-| `webapp/`, `map_web/`, `Dockerfile`, `render.yaml` | web apps and deploy |
-| `test_*.py` | offline unit tests |
-| `archive/` | old experiments and data (git-ignored, kept only on your Mac) |
+| File | Folder | Role |
+|---|---|---|
+| `pipeline.py` | interlinking_app | the whole refresh for one post (entry point) |
+| `parser.py` | core | HTML → nodes |
+| `models.py` | core | shared data shapes (`LinkableNode`, `LinkProposal`, `ValidatedEdit`, …) |
+| `inventory.py` | interlinking_app | the site's pages, delta-synced |
+| `wp_client.py` | interlinking_app | the only file that talks to WordPress |
+| `sitemap_source.py` | core | pages from sitemaps (non-WordPress sites) |
+| `site_pages.py` | core | reading a site: sitemaps, a post's article, its internal links |
+| `page_types.py` | core | page type per URL |
+| `site_settings.py` | interlinking_app | per-client switches |
+| `site_anchors.py` | interlinking_app | the site's existing anchor → page links |
+| `link_health.py` | interlinking_app | dead-link detection and fix |
+| `jev_client.py` | core | the Jev client, answer cache, cost counter |
+| `jev_linker.py` | interlinking_app | target selection with Jev (term route + fallback stages) |
+| `term_linker.py` | interlinking_app | term index, matching, selection, placement nudges, crowding |
+| `topic_engine.py` | interlinking_app | the map inside the engine: loading, placing new pages, topic order |
+| `cluster_linker.py` | interlinking_app | hub-and-spoke links for the post's own cluster |
+| `topic_maps.py` | map_app | build / score topical maps, page roles, place new pages (+ API routes) |
+| `llm_proposer_minimax.py` | core | MiniMax anchors for fallback and cluster links |
+| `validator.py` | interlinking_app | deterministic accept / reject |
+| `patcher.py` | interlinking_app | apply edits to the tree |
+| `render_report.py` | interlinking_app | before / after HTML report |
+| `run_case.py`, `make_test_case.py`, `score_against_gold.py`, `replay_topics.py`, `run_new_posts.py` | interlinking_app | testing |
+| `topic_experiment.py`, `build_topic_map.py`, `topic_map/`, `topic_test/` | interlinking_app | the topic research |
+| `server.py` + `static/` / `web/` | each app | the two web apps |
+| `Dockerfile`, `render.yaml`, `requirements.txt` | top | deploy |
+| `test_*.py` | each app | offline unit tests (`python3 -m unittest` from that folder) |
+| `archive/` | top | old experiments and data (git-ignored, kept only on your Mac) |
 
 Every file starts with a header saying what it does, where it sits in the pipeline and its
 main functions.
@@ -281,6 +352,9 @@ main functions.
 | `FALLBACK_MIN` / `FALLBACK_SHARE` | 0.85 / 0.30 | fallback bar and budget share |
 | `TOPIC_PIPELINE` | 0 | 1 = topic order |
 | `TOPIC_INTRO_MIN` | 0.40 | fit an intro page needs to take a first mention |
+| `CLUSTER_LINKS` | 1 | hub-and-spoke links (with `TOPIC_PIPELINE=1`) |
+| `CLUSTER_HUB_MIN` / `CLUSTER_SIBLING_MIN` | 0.40 / 0.60 | fit the hub / a spoke needs |
+| `CLUSTER_SIBLINGS` / `CLUSTER_SPOKES` | 4 / 8 | spokes a spoke post / the hub post links at most |
 | `JEV_MOCK` | 0 | 1 = offline fake Jev (free, meaningless) |
 | `MAX_ANCHOR_WORDS` / `MAX_REWORD_WORDS` | 5 / 6 | MiniMax anchor limits |
 

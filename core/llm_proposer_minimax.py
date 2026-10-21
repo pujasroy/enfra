@@ -1,0 +1,471 @@
+"""
+llm_proposer_minimax.py - MiniMax writes the anchor text for fallback links.
+==============================================================================
+
+WHERE IT SITS
+    pipeline.py -> jev_linker.select_targets() picks WHICH page each paragraph links
+    to. For word links (term_linker) the anchor is the matching phrase itself, so no
+    language model is needed. For fallback links (a paragraph Jev is sure about but
+    whose text names the page only loosely) MiniMax writes the anchor: it is given the
+    paragraph and the one page Jev chose, and proposes an edit.
+
+WHAT IT RETURNS
+    LinkProposal objects (models.py): which operation (INJECTION = link existing
+    words verbatim; GENERATED_INJECTION = reword 2-6 words into a short anchor, always
+    flagged for review), the anchor text, the target page id. validator.py then checks
+    every proposal against the real HTML before anything is applied.
+
+HOW A CALL WORKS
+    1. Each paragraph is looked up in a disk cache first (llm_proposal_cache.json),
+       keyed by model + prompt version + the paragraph's text + its candidate pages.
+       A repeat question costs nothing.
+    2. The rest are packed into as few requests as fit MAX_PROMPT_TOKENS (one request
+       sees many paragraphs, so it can avoid giving one page to two of them).
+    3. MiniMax's answer is parsed defensively: its <think>...</think> reasoning is
+       stripped, the JSON object is cut out of any surrounding text, and every entry
+       is validated against the LinkProposal schema.
+    4. Rate limits and server errors are retried with back-off; other errors are raised.
+
+MiniMax's API is OpenAI-compatible, so this uses the `openai` package with MiniMax's
+base URL. Needs MINIMAX_API_KEY. topic_maps.py also uses this module's client to name
+a site's topics.
+
+Settings: MINIMAX_MODEL (MiniMax-M3; M2.7 was retired by MiniMax in Oct 2026), MINIMAX_MAX_PROMPT_TOKENS_PER_REQUEST (20,000),
+MINIMAX_MAX_OUTPUT_TOKENS (28,000 - MiniMax is a reasoning model, so the output budget
+must cover its thinking as well as the answer).
+"""
+from __future__ import annotations
+
+import data_dir
+import hashlib
+import json
+import os
+import random
+import re
+import time
+from typing import Dict, List, Optional, Set, Tuple
+
+from openai import APIConnectionError, APIStatusError, OpenAI, RateLimitError
+
+from models import Candidate, LinkableNode, LinkProposal
+
+MINIMAX_BASE_URL = "https://api.minimax.io/v1"
+MINIMAX_MODEL = os.environ.get("MINIMAX_MODEL", "MiniMax-M3")
+_MAX_PROMPT_TOKENS_PER_REQUEST = int(os.environ.get("MINIMAX_MAX_PROMPT_TOKENS_PER_REQUEST", "20000"))
+_MAX_OUTPUT_TOKENS = int(os.environ.get("MINIMAX_MAX_OUTPUT_TOKENS", "28000"))
+_MAX_ATTEMPTS = 5                 # connection / server errors
+_BASE_BACKOFF_SECONDS = 3
+_MAX_RATE_LIMIT_ATTEMPTS = 3
+_RATE_LIMIT_RETRY_SECONDS = 20
+CACHE_PATH = data_dir.path("llm_proposal_cache.json")
+# Bump when the prompt changes, so answers to an older prompt aren't reused from the cache.
+_PROMPT_VERSION = "anchor-style-v2-rewording"
+
+
+# ==========================================================================
+# The prompt
+# ==========================================================================
+BATCH_SYSTEM_PROMPT = """You are an internal-linking assistant for a WordPress blog.
+You will be given MULTIPLE nodes at once, each one a separate paragraph/
+list-item/heading from the same post, clearly separated by a
+"--- NODE <id> ---" header.
+
+Each node block's TEXT and EXISTING LINKS are the ONLY things you are
+allowed to edit for that node - an edit's node_id, new_anchor_text,
+existing_anchor_text, existing_href, and existing_plain_text must all come
+from THAT node's own TEXT/EXISTING LINKS, never from another node's block.
+
+Some node blocks also include a CONTEXT section - the plain text of the
+paragraph(s) immediately before and/or after this node in the actual post.
+CONTEXT is background ONLY, to help you judge whether a link truly fits
+here (e.g. whether the surrounding discussion is still about the same
+topic as an existing link's target, or whether a candidate page is
+actually relevant to what this whole section is about, not just this one
+sentence in isolation). NEVER source new_anchor_text, existing_anchor_text,
+or existing_plain_text from CONTEXT text - those must always be verbatim
+substrings of that node's own TEXT. CONTEXT exists to inform your judgment
+about THIS node's own edit, not to hand you extra text to edit.
+
+The candidate pages (the real pages you may link to) may appear in one of
+two layouts, depending on the request: either ONE shared "CANDIDATE
+PAGES" list before all the node blocks (meaning that exact same list of
+pages applies to every node below it), or a separate "CANDIDATE PAGES FOR
+THIS NODE" list inside each individual node's own block. Either way, the
+rule is the same: only ever pick a target_post_id that appears in a
+candidate list actually shown to you. Each candidate page is shown with
+its title AND a short excerpt of what it CURRENTLY actually says - use
+the excerpt, not just the title, to judge real topical fit: a page's
+title can be stale or generic (a page titled "SEO Tools" may have been
+rewritten since and now be about something else entirely), so the excerpt
+is the more reliable signal of what a reader would actually find there.
+This also applies to an EXISTING link already in a node: if that
+node's own EXISTING LINKS entry names a target whose current excerpt no
+longer matches the surrounding text (see CONTEXT above), treat it the same
+as any other stale link worth fixing with STRING_REPLACE/URL_REPLACE/
+URL_STRING_REPLACE - don't assume an existing link is still a good fit
+just because it's already there.
+
+For each node, you may propose AT MOST ONE link edit, chosen from these six
+operations: URL_REPLACE, STRING_REPLACE, URL_STRING_REPLACE, INJECTION,
+GENERATED_REPLACE, GENERATED_INJECTION.
+
+The first four are VERBATIM operations: the anchor text must already exist,
+word for word, in the node's own text. The last two are GENERATED
+operations: the FINAL displayed anchor is short new wording you write
+yourself, for when no existing phrase in the node's text works as-is for
+the best candidate - e.g. the node's wording is about an older, less
+specific topic, and the most relevant candidate is a newer or more
+specific page the node's exact words never quite name.
+
+IMPORTANT: a GENERATED operation is NOT for inserting a link with no
+connection to the node's actual text. It is a SMALL rewording of text that
+is ALREADY there and ALREADY at least somewhat related - never a full
+rewrite, and never used when a node has no real overlap with any
+candidate at all. If nothing in a node's text has any real connection to
+a relevant candidate, propose nothing for that node, exactly as you would
+today.
+
+STRONGLY PREFER a verbatim operation whenever any existing phrase in the
+node's text can reasonably serve as the anchor. Only use a GENERATED
+operation when you have checked and no existing phrase works AS WRITTEN,
+but a real, related phrase in the node's text is still there to build
+from.
+
+Hard rules (apply separately, per node):
+  - You may ONLY pick target_post_id values that appear in a candidate
+    list that applies to that node (the shared list above all nodes, if
+    that's the layout you were given, or that node's own list otherwise).
+    Never invent an id or url.
+  - For URL_REPLACE, STRING_REPLACE, URL_STRING_REPLACE, INJECTION:
+    new_anchor_text MUST be an exact, verbatim substring of THAT NODE'S
+    text. Do not paraphrase, translate, or summarize it.
+  - For GENERATED_REPLACE, GENERATED_INJECTION: write your new anchor into
+    generated_text - a short, natural phrase (1-8 words), in the same
+    voice/tone as the surrounding text. Also copy that same text into
+    new_anchor_text (the field is always required by the schema, but for
+    these two operations only generated_text is actually used).
+  - existing_anchor_text and existing_href MUST exactly match one of the
+    existing links given for that node, for URL_REPLACE, STRING_REPLACE,
+    URL_STRING_REPLACE, and GENERATED_REPLACE (all four require replacing a
+    link that is really there). Leave both null for INJECTION and
+    GENERATED_INJECTION (neither has an existing link to point at).
+  - For GENERATED_INJECTION ONLY: set existing_plain_text to a real,
+    verbatim phrase from that node's text that is NOT already part of a
+    link - this is the real text your generated_text is replacing. It must
+    be an exact substring of the node's text, same rule as new_anchor_text
+    for the verbatim ops. Leave existing_plain_text null for every other
+    operation.
+  - If nothing in a node's candidate list is genuinely relevant, DO NOT
+    include an entry for that node at all - it is fine, and expected, for
+    your output to have fewer entries than there were nodes.
+  - Every entry you DO return must set node_id to the exact id from that
+    node's own "--- NODE <id> ---" header.
+  - Respond ONLY as a JSON array of proposals in the schema you are given.
+    Do not output HTML, markdown, or any prose outside the array.
+
+CROSS-NODE RULE (apply across ALL nodes in this request together, not per
+node in isolation): if more than one node below could reasonably link to
+the SAME target_post_id, do NOT propose that target for all of them.
+Compare the nodes competing for it and propose it for ONLY the single node
+where it is the best, most natural fit (the strongest topical match, the
+most natural anchor phrase, the most central mention of that
+topic/entity) - leave it out of every other node's entry entirely, even if
+those other nodes also have a reasonable, weaker connection. A page should
+normally be linked at most once across this whole request unless it is
+genuinely central to more than one distinct, well-separated part of the
+post. This is your judgment call to make - you can see every node's actual
+text here, which is a better position to decide from than a rule applied
+after the fact with no way to compare quality.
+"""
+
+SCHEMA_INSTRUCTIONS = """
+Respond with a single JSON OBJECT (not a bare array) of exactly this shape:
+{"proposals": [ <zero or more proposal objects, one per node you are editing> ]}
+
+Each proposal object must have exactly these fields:
+  - node_id: string (required) - the exact id from that node's own header
+  - operation: string (required) - one of "URL_REPLACE", "STRING_REPLACE",
+    "URL_STRING_REPLACE", "INJECTION", "GENERATED_REPLACE",
+    "GENERATED_INJECTION"
+  - existing_anchor_text: string or null
+  - existing_href: string or null
+  - existing_plain_text: string or null
+  - new_anchor_text: string (required, even for GENERATED_* operations -
+    see the rules above for what to put there)
+  - generated_text: string or null
+  - target_post_id: integer (required) - must be one of the target_post_id
+    values shown in a candidate list you were actually given
+  - reason: string or null - a short note on why this edit makes sense
+
+If a node has nothing worth linking, simply omit an entry for it - do not
+include a null or empty placeholder entry. Output ONLY the JSON object,
+no markdown code fences, no prose before or after it.
+"""
+
+# Added after scoring runs against real editors' links: long invented anchors and
+# edits to links that don't exist were the main failure modes.
+ANCHOR_STYLE_RULES = """
+
+ANCHOR STYLE (strict - these override anything above):
+  - An anchor is 1-4 words: a noun phrase naming the concept the target page
+    explains, copied exactly from the node's text. Never link a whole clause,
+    a verb phrase, or a sentence fragment.
+  - Use INJECTION when a 1-4 word phrase in the node clearly names the target
+    page's concept (e.g. "content decay" for a content-decay guide).
+  - REWORDING: if the node talks about the target's concept but only in loose
+    words (e.g. "pages losing traction" for a content-decay guide), use
+    GENERATED_INJECTION: existing_plain_text = that exact phrase from the node
+    (at most 6 words), generated_text = a 2-4 word rewording that names the
+    concept the way the target page does (e.g. "decaying content pages").
+    The sentence must keep its meaning, read naturally and stay grammatical
+    with the new words; keep the original capitalisation style. An editor
+    reviews every rewording before it is published.
+  - Use STRING_REPLACE / URL_REPLACE / URL_STRING_REPLACE / GENERATED_REPLACE
+    ONLY when that node's EXISTING LINKS list is non-empty, and only for a
+    link that appears in it exactly. Never invent an existing link.
+  - If the node doesn't genuinely talk about what the target page is about,
+    propose nothing for that node.
+"""
+SYSTEM_PROMPT = BATCH_SYSTEM_PROMPT + SCHEMA_INSTRUCTIONS + ANCHOR_STYLE_RULES
+
+_CONTEXT_CHARS = 400   # surrounding-paragraph text per neighbour, so context doesn't balloon the prompt
+
+
+MUST_LINK_NOTE = ("MUST LINK: this paragraph was picked as the place to link target_post_id={pid}, a page in "
+                  "the same topic cluster as this post. Link it here: INJECTION on 1-4 existing words that name "
+                  "what the page covers; if no words name it, GENERATED_INJECTION rewording at most 6 existing "
+                  "words into an anchor that does. Propose nothing only if any link here would read wrong.")
+
+
+def build_batch_user_prompt(nodes_and_candidates: List[Tuple[LinkableNode, List[Candidate]]],
+                            all_nodes_in_order: Optional[List[LinkableNode]] = None,
+                            must_link: Optional[Set[str]] = None) -> str:
+    """
+    One prompt for several paragraphs ("nodes"). Each node block has its TEXT, its
+    EXISTING LINKS (resolved to the target's current title when the target is a
+    candidate), optionally a CONTEXT of the paragraphs before and after it
+    (all_nodes_in_order), and its candidate pages. When every node shares one
+    candidate list, the list is printed once at the top instead of under every node.
+    Nodes in must_link (cluster links, cluster_linker.py) get a MUST LINK line.
+    """
+    must_link = must_link or set()
+    lines: List[str] = []
+    keys = {tuple(sorted((c.target_post_id, c.title, c.url) for c in cands)) for _, cands in nodes_and_candidates}
+    shared = nodes_and_candidates[0][1] if len(keys) == 1 and nodes_and_candidates else None
+
+    def fmt(c: Candidate) -> str:
+        excerpt = f' excerpt="{c.excerpt}"' if c.excerpt else ""
+        return f'  - target_post_id={c.target_post_id} title="{c.title}"{excerpt}'
+
+    if shared is not None:
+        lines.append("CANDIDATE PAGES (same list applies to every node below - pick target_post_id from here only):")
+        lines += [fmt(c) for c in shared]
+        lines.append("")
+    position = {n.node_id: i for i, n in enumerate(all_nodes_in_order)} if all_nodes_in_order is not None else {}
+
+    for node, cands in nodes_and_candidates:
+        lines.append(f"--- NODE {node.node_id} ---")
+        if node.node_id in position:
+            i = position[node.node_id]
+            ctx = []
+            if i > 0 and all_nodes_in_order[i - 1].text.strip():
+                ctx.append(f'PRECEDING: "{all_nodes_in_order[i - 1].text.strip()[:_CONTEXT_CHARS]}"')
+            if i < len(all_nodes_in_order) - 1 and all_nodes_in_order[i + 1].text.strip():
+                ctx.append(f'FOLLOWING: "{all_nodes_in_order[i + 1].text.strip()[:_CONTEXT_CHARS]}"')
+            if ctx:
+                lines.append("CONTEXT (surrounding paragraphs - background only, never a source of anchor text):")
+                lines += [f"  {c}" for c in ctx]
+        lines.append(f'TEXT: "{node.text}"')
+        by_url: Dict[str, Candidate] = {c.url: c for c in (shared if shared is not None else cands)}
+        if node.existing_links:
+            lines.append("EXISTING LINKS IN THIS TEXT:")
+            for link in node.existing_links:
+                target = by_url.get(link.href)
+                if target is not None:
+                    excerpt = f' current_excerpt="{target.excerpt}"' if target.excerpt else ""
+                    lines.append(f'  - anchor_text="{link.anchor_text}" href="{link.href}" '
+                                 f'current_title="{target.title}"{excerpt}')
+                else:
+                    lines.append(f'  - anchor_text="{link.anchor_text}" href="{link.href}"')
+        else:
+            lines.append("EXISTING LINKS IN THIS TEXT: none")
+        if shared is None:
+            lines.append("CANDIDATE PAGES FOR THIS NODE (pick target_post_id from here only):")
+            lines += [fmt(c) for c in cands]
+        if node.node_id in must_link and cands:
+            lines.append(MUST_LINK_NOTE.format(pid=cands[0].target_post_id))
+        lines.append("")
+    return "\n".join(lines)
+
+
+# ==========================================================================
+# The answer cache (exact-match: a changed paragraph or candidate list is a miss)
+# ==========================================================================
+_cache: Optional[Dict[str, List[dict]]] = None
+
+
+def _cache_key(node: LinkableNode, candidates: List[Candidate], must: bool = False) -> str:
+    payload = json.dumps({"model": f"{MINIMAX_MODEL}|{_PROMPT_VERSION}" + ("|must-link" if must else ""),
+                          "node_text": node.text,
+                          "existing_links": [(l.anchor_text, l.href) for l in node.existing_links],
+                          "candidates": sorted((c.target_post_id, c.title, c.url, c.excerpt) for c in candidates)},
+                         sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _cache_get(key: str) -> Optional[List[LinkProposal]]:
+    global _cache
+    if _cache is None:
+        _cache = {}
+        if os.path.exists(CACHE_PATH):
+            with open(CACHE_PATH, encoding="utf-8") as fh:
+                _cache = json.load(fh)
+    entry = _cache.get(key)
+    return None if entry is None else [LinkProposal.model_validate(item) for item in entry]
+
+
+def _cache_put(key: str, proposals: List[LinkProposal]) -> None:
+    _cache_get(key)                      # make sure the cache is loaded
+    _cache[key] = [p.model_dump() for p in proposals]
+    with open(CACHE_PATH, "w", encoding="utf-8") as fh:
+        json.dump(_cache, fh, indent=2)
+
+
+# ==========================================================================
+# Calling MiniMax
+# ==========================================================================
+_client: Optional[OpenAI] = None
+
+
+def _get_client() -> OpenAI:
+    global _client
+    if _client is None:
+        api_key = os.environ.get("MINIMAX_API_KEY")
+        if not api_key:
+            raise RuntimeError("MINIMAX_API_KEY is not set (put it in .env or the environment).")
+        _client = OpenAI(api_key=api_key, base_url=MINIMAX_BASE_URL, timeout=120.0)
+    return _client
+
+
+def _call_with_retry(user_prompt: str, system_prompt: str):
+    """
+    One chat completion. Rate limit (429): wait (Retry-After) and retry. Connection or
+    5xx error: exponential back-off. Any other 4xx: raise - retrying won't fix it. Asks
+    for JSON mode first and drops it once if MiniMax rejects the parameter (400).
+    """
+    client = _get_client()
+    json_mode, server_errors, rate_limits = True, 0, 0
+    while True:
+        try:
+            kwargs = dict(model=MINIMAX_MODEL, temperature=0.1, max_tokens=_MAX_OUTPUT_TOKENS,
+                          messages=[{"role": "system", "content": system_prompt},
+                                    {"role": "user", "content": user_prompt}])
+            if json_mode:
+                kwargs["response_format"] = {"type": "json_object"}
+            return client.chat.completions.create(**kwargs)
+        except RateLimitError as e:
+            rate_limits += 1
+            if rate_limits >= _MAX_RATE_LIMIT_ATTEMPTS:
+                raise
+            try:
+                wait = float(e.response.headers.get("retry-after") or _RATE_LIMIT_RETRY_SECONDS)
+            except Exception:
+                wait = _RATE_LIMIT_RETRY_SECONDS
+            print(f"  [minimax] rate limited - waiting {wait:.0f}s (retry {rate_limits}/{_MAX_RATE_LIMIT_ATTEMPTS})")
+            time.sleep(wait)
+        except (APIConnectionError, APIStatusError) as e:
+            status = getattr(e, "status_code", None)
+            if status is not None and status < 500:
+                if json_mode and status == 400:
+                    print("  [minimax] JSON mode rejected (400) - retrying once without it")
+                    json_mode = False
+                    continue
+                raise
+            server_errors += 1
+            if server_errors >= _MAX_ATTEMPTS:
+                raise
+            wait = _BASE_BACKOFF_SECONDS * 2 ** (server_errors - 1)
+            print(f"  [minimax] {'server error ' + str(status) if status else 'connection error'} - "
+                  f"waiting {wait:.0f}s (retry {server_errors}/{_MAX_ATTEMPTS})")
+            time.sleep(wait + random.uniform(0, 1))
+
+
+def _extract_json_object(text: str) -> str:
+    """The JSON answer inside MiniMax's reply: drop <think>...</think> reasoning, then
+    take the first '{' to the last '}' (it sometimes adds code fences or a sentence)."""
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    start, end = text.find("{"), text.rfind("}")
+    return text if start == -1 or end < start else text[start:end + 1]
+
+
+def _split_into_batches(items: List[Tuple[LinkableNode, List[Candidate]]],
+                        all_nodes_in_order, must_link=None) -> List[List[Tuple[LinkableNode, List[Candidate]]]]:
+    """Greedy fill: as many paragraphs per request as fit MAX_PROMPT_TOKENS (chars / 3)."""
+    batches, current = [], []
+    for item in items:
+        trial = current + [item]
+        if len(build_batch_user_prompt(trial, all_nodes_in_order, must_link)) // 3 > _MAX_PROMPT_TOKENS_PER_REQUEST and current:
+            batches.append(current)
+            current = [item]
+        else:
+            current = trial
+    return batches + ([current] if current else [])
+
+
+def _call_minimax_for_batch(batch, all_nodes_in_order, must_link=None):
+    user_prompt = build_batch_user_prompt(batch, all_nodes_in_order=all_nodes_in_order, must_link=must_link)
+    choice = _call_with_retry(user_prompt, SYSTEM_PROMPT).choices[0]
+    raw = choice.message.content or ""
+    finish = getattr(choice, "finish_reason", "unknown")
+    fix = (f"Lower MINIMAX_MAX_PROMPT_TOKENS_PER_REQUEST ({_MAX_PROMPT_TOKENS_PER_REQUEST}) for smaller "
+           f"batches and/or raise MINIMAX_MAX_OUTPUT_TOKENS ({_MAX_OUTPUT_TOKENS}).")
+    if not raw.strip():
+        raise RuntimeError(f"MiniMax returned an empty answer for {len(batch)} paragraphs "
+                           f"(finish_reason={finish!r}): the batch was too big to finish. {fix}")
+    if raw.lstrip().startswith("<think>") and "</think>" not in raw:
+        raise RuntimeError(f"MiniMax ran out of output budget while still reasoning, for {len(batch)} "
+                           f"paragraphs (finish_reason={finish!r}). {fix}")
+    try:
+        parsed = json.loads(_extract_json_object(raw))
+    except json.JSONDecodeError as e:
+        raise RuntimeError(f"MiniMax's answer for {len(batch)} paragraphs wasn't JSON. "
+                           f"It began: {raw[:300]!r}") from e
+    items = parsed["proposals"] if isinstance(parsed, dict) else parsed
+    return [LinkProposal.model_validate(item) for item in items], user_prompt, raw
+
+
+def propose_edits_for_nodes_batch(nodes_and_candidates: List[Tuple[LinkableNode, List[Candidate]]],
+                                  all_nodes_in_order: Optional[List[LinkableNode]] = None,
+                                  return_debug: bool = False, must_link: Optional[Set[str]] = None):
+    """
+    Proposals for every (paragraph, candidate pages) pair: cached answers first, the
+    rest in as few MiniMax requests as fit. With return_debug, also returns the
+    prompts and raw answers (joined with ---BATCH---). must_link: node ids that are cluster
+    links - MiniMax is told to link there (rewording up to 6 words if no words fit).
+    """
+    must_link = set(must_link or ())
+    items = [(n, c) for n, c in nodes_and_candidates if c]
+    proposals: List[LinkProposal] = []
+    to_ask = []
+    for node, cands in items:
+        cached = _cache_get(_cache_key(node, cands, node.node_id in must_link))
+        if cached is None:
+            to_ask.append((node, cands))
+        else:
+            proposals.extend(cached)
+    if items and len(to_ask) < len(items):
+        print(f"{len(items) - len(to_ask)} paragraph(s) answered from the MiniMax cache (free).")
+    prompts, raws = [], []
+    batches = _split_into_batches(to_ask, all_nodes_in_order, must_link) if to_ask else []
+    for i, batch in enumerate(batches, start=1):
+        print(f"Calling MiniMax ({MINIMAX_MODEL}) with {len(batch)} paragraph(s), request {i}/{len(batches)}...")
+        got, prompt, raw = _call_minimax_for_batch(batch, all_nodes_in_order, must_link)
+        prompts.append(prompt)
+        raws.append(raw)
+        for node, cands in batch:       # cache each paragraph's own answer (an empty list is an answer too)
+            mine = [p for p in got if p.node_id == node.node_id]
+            _cache_put(_cache_key(node, cands, node.node_id in must_link), mine)
+            proposals.extend(mine)
+    if return_debug:
+        return proposals, ("\n\n---BATCH---\n\n".join(prompts) or None), ("\n\n---BATCH---\n\n".join(raws) or None)
+    return proposals

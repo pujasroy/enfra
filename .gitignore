@@ -20,13 +20,14 @@ inventory/
 jev_stage1_cache.json
 jev_answer_cache.json
 wp_zapier_state.json
-tests/*/report_*
-tests/_page_meta_cache.json
+interlinking_app/tests/*/report_*
+interlinking_app/tests/_page_meta_cache.json
 inventory/*_anchors.json
 
-# web app runs (pasted pages + results)
-webapp/runs/
-topic_test/
-webapp/maps/
+# data the apps make (see core/data_dir.py): web-app runs, topical maps
+runs/
+maps/
+interlinking_app/topic_test/
 
+# old experiments, data and saved pages - kept on disk, not in the repo
 archive/

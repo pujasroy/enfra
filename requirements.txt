@@ -1,5 +1,4 @@
-# Everything the engine, the web apps and the test tools need.
-# (webapp/requirements.txt is the same list - the Docker build installs that one.)
+# Everything both apps and the test tools need (the Docker build installs this list).
 fastapi>=0.110
 uvicorn[standard]>=0.29
 beautifulsoup4>=4.12
