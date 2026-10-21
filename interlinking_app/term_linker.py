@@ -70,6 +70,11 @@ Settings (env vars):
                                anchors never contain a comma or end on a small word ("across")
   TERM_QUESTION         destination  what a term links to: its explainer OR the site's own page for
                                it (feature / integration / how-to); "explainer" = explainers only
+  TERM_TITLE_WORDS      4      a paragraph quoting a page's title word for word (4+ words, or any title right
+                               after a pointer phrase) links exactly those words, ahead of everything else
+                               (title_matches). Up to 14 words; no Jev needed.
+  TERM_CUE_DROP         0.15   after a pointer phrase ("check out our guide on X", "(The full walkthrough: X)",
+                               "see also: X") a phrase needs this much less fit, and that mention wins for its page
   CROWD                 1      0 = no crowding rule
   CROWD_SPAN / CROWD_MAX 100 / 6  at most 6 links (old + new) in any ~100-word stretch - only
                                real pile-ups move on to a calmer mention
@@ -404,6 +409,114 @@ class TermLink:
     score: float
     choice_prob: float
     alts: Dict[int, float] = field(default_factory=dict)   # every page Jev rated for this phrase: fit
+    kind: str = "term"       # "term" (a phrase Jev judged) | "title" (the page's own title, word for word)
+    cue: bool = False        # sits right after "check out our guide on ...", "full walkthrough: ..." etc.
+
+    @property
+    def strong(self) -> bool:
+        """The writer clearly points at this page: its exact title, or a pointer phrase before it."""
+        return self.kind == "title" or self.cue
+
+
+# ==========================================================================
+# The writer pointing at a page: pointer phrases and exact titles
+# ==========================================================================
+# "check out our guide on X", "read our post about X", "(The full walkthrough: X)", "see also: X",
+# "related reading: X", "we cover this in X" - the text right after one is a reference to a page.
+_DOC = (r"(?:guide|post|article|walkthrough|tutorial|breakdown|piece|primer|explainer|checklist|template|"
+        r"playbook|deep[ -]dive|write-?up|overview|case study|report|resource|blog post|roundup|comparison)s?")
+CUE_RE = re.compile(
+    r"(?:\b(?:check out|take a look at|have a look at|look at|see|read|reading|learn more (?:in|about|from|with)?|"
+    r"explore|dive into|head (?:over )?to|refer to|go to|start with|follow|use|grab|download)\s+"
+    r"(?:our|the|this|my|a|an)?\s*(?:\w+(?:-\w+)*\s+){0,3}?" + _DOC + r"\s*(?:on|to|about|for|of|in|:|-|—|–)?\s*"
+    r"|\b(?:full|complete|detailed|step-by-step|in-depth|ultimate|our|the)\s+(?:\w+\s+)?" + _DOC + r"\s*[:—–-]\s*"
+    r"|\b(?:see also|related reading|further reading|related|more on this|read more|learn more|read next|also read)\s*[:—–-]\s*"
+    r"|\bwe (?:cover|covered|explain|explained|wrote about|break down|broke down|go deeper on|dig into)\s+"
+    r"(?:this|that|it|these|them)?\s*(?:in more detail\s*)?(?:in|here|on)\s+(?:our|the|this)?\s*)",
+    re.I)
+CUE_REACH = 140                    # how far after the pointer phrase the reference can sit (characters)
+CUE_KEEP_DROP = _f("TERM_CUE_DROP", "0.15")     # a phrase right after a pointer needs this much less fit
+TITLE_MAX_WORDS = 14
+TITLE_MIN_WORDS = 3                 # shorter titles ("SEO", "Pricing") are never matched this way
+# A 3-word title quoted in the text ("Google Search Console", "Core Web Vitals") is usually just a
+# phrase, and Jev already judges it as one; it only counts as the writer pointing at that page
+# right after a pointer phrase. Measured on 7 test posts: 4+ word titles were the editor's link
+# for 10 of 13 pages (all 3 after a pointer phrase); 3-word ones for about 5 of 16.
+TITLE_STRONG_WORDS = int(_f("TERM_TITLE_WORDS", "4"))
+
+
+def cue_regions(text: str) -> List[Tuple[int, int]]:
+    """(start, end) of the text each pointer phrase points at: up to the end of its sentence or bracket."""
+    out = []
+    for m in CUE_RE.finditer(text or ""):
+        a = m.end()
+        stop = re.search(r"[.!?;)\]](\s|$)|\n", text[a:a + CUE_REACH])
+        b = a + (stop.start() + 1 if stop else min(CUE_REACH, len(text) - a))
+        if b > a:
+            out.append((a, b))
+    return out
+
+
+def in_cue(start: int, end: int, regions: List[Tuple[int, int]]) -> bool:
+    return any(a <= start < b and end <= b + 2 for a, b in regions)
+
+
+_FOLD = str.maketrans({"’": "'", "‘": "'", "“": '"', "”": '"', "–": "-", "—": "-", "\u00a0": " ", "\t": " ",
+                       "\n": " "})
+
+
+def _fold(s: str) -> str:
+    """Lower case, straight quotes and dashes - the same length as s, so positions still line up."""
+    return (s or "").translate(_FOLD).lower()
+
+
+def title_phrases(title: str) -> List[str]:
+    """A page's title as a writer would quote it: the whole title (without a '| Site name' suffix),
+    and the part before ':' or '?' when that alone is 3+ words ('What is WebMCP? Websites that...')."""
+    t = re.sub(r"\s+[|·]\s+[^|·]+$", "", (title or "").strip())
+    t = re.sub(r"\s+", " ", t).strip(" .")
+    out = [t]
+    head = re.split(r"[:?]", t)[0].strip()
+    if head != t:
+        out.append(head)
+    return [_fold(p) for p in out if TITLE_MIN_WORDS <= len(p.split()) <= TITLE_MAX_WORDS]
+
+
+def title_matches(nodes, inv: Inventory, exclude_ids: Iterable[int] = ()) -> List[TermLink]:
+    """
+    Every place a paragraph quotes a page's title word for word ("The full walkthrough: how to make
+    your website agent-ready") -> a link on exactly those words. No model needed: an exact title is
+    the strongest phrase match there is. Longest titles first, so a long title isn't cut short by a
+    shorter one inside it.
+    """
+    excl = set(exclude_ids)
+    phrases = []
+    for pid, p in inv.pages.items():
+        if pid in excl:
+            continue
+        for ph in title_phrases(p.title):
+            phrases.append((ph, pid))
+    phrases.sort(key=lambda x: -len(x[0]))
+    out: List[TermLink] = []
+    for n in nodes:
+        text = n.text or ""
+        low = _fold(text)
+        taken: List[Tuple[int, int]] = []
+        regions = cue_regions(text)
+        for ph, pid in phrases:
+            i = low.find(ph)
+            while i >= 0:
+                j = i + len(ph)
+                whole = (i == 0 or not low[i - 1].isalnum()) and (j == len(low) or not low[j].isalnum())
+                if whole and not any(i < b and a < j for a, b in taken):
+                    cue = in_cue(i, j, regions)
+                    if len(ph.split()) >= TITLE_STRONG_WORDS or cue:
+                        taken.append((i, j))
+                        out.append(TermLink(n.node_id, text[i:j], i, inv.get(pid), 1.0, 1.0, {}, kind="title",
+                                            cue=cue))
+                    break
+                i = low.find(ph, i + 1)
+    return out
 
 
 def judge_paragraph(jev, state: Dict, spans: List[Span], inv: Inventory,
@@ -433,8 +546,10 @@ def judge_paragraph(jev, state: Dict, spans: List[Span], inv: Inventory,
         ans.update(jev.ask("terms", state, chunk))
 
     out: List[TermLink] = []
+    regions = cue_regions(state.get("paragraph", "")) if isinstance(state, dict) else []
     for si, sp in enumerate(spans):
         choice = ans.get(f"c{si}", {})
+        cue = bool(regions) and in_cue(sp.start, sp.end, regions)
         probs = choice.get("probabilities", {})
         best = None
         for pid in sp.candidates:
@@ -446,11 +561,11 @@ def judge_paragraph(jev, state: Dict, spans: List[Span], inv: Inventory,
             score = fit + 0.05 * prob
             if best is None or score > best[0]:
                 best = (score, pid, fit, prob)
-        if best and best[2] >= TERM_KEEP:
+        if best and best[2] >= TERM_KEEP - (CUE_KEEP_DROP if cue else 0.0):
             vetoed = choice.get("choice") == "none" and choice.get("confidence", 0) >= 0.6
             alts = {pid: f for pid in sp.candidates
                     for f in [ans.get(f"t{si}_{pid}", {}).get("noul", 0.0)] if not vetoed or f >= 0.85}
-            out.append(TermLink(sp.node_id, sp.text, sp.start, inv.get(best[1]), best[2], best[3], alts))
+            out.append(TermLink(sp.node_id, sp.text, sp.start, inv.get(best[1]), best[2], best[3], alts, cue=cue))
         if trace is not None:
             trace.append({"term": sp.text, "start": sp.start, "end": sp.end,
                           "candidates": list(sp.candidates),
@@ -654,9 +769,17 @@ def select_links(found: List[TermLink], node_order: Dict[str, int], budget: int,
     still goes in the bullet or next to its neighbour.
     """
     used_pages = dict(used_pages or {})
+    # a page's exact title, or a phrase right after "check out our guide on...", is the writer pointing
+    # at that page: it wins over the page's other mentions and over overlapping shorter phrases
+    strong_spans: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
+    for t in found:
+        if t.strong:
+            strong_spans[t.node_id].append((t.start, t.start + len(t.anchor)))
+    found = [t for t in found if t.strong or not any(t.start < b and a < t.start + len(t.anchor)
+                                                     for a, b in strong_spans.get(t.node_id, ()))]
     if SKIP_OPENING and opening:
         elsewhere = {t.page.id for t in found if t.node_id != opening}
-        found = [t for t in found if not (t.node_id == opening and t.page.id in elsewhere)]
+        found = [t for t in found if t.strong or not (t.node_id == opening and t.page.id in elsewhere)]
     by_page: Dict[int, List[TermLink]] = defaultdict(list)
     for t in found:
         by_page[t.page.id].append(t)
@@ -668,6 +791,8 @@ def select_links(found: List[TermLink], node_order: Dict[str, int], budget: int,
         return (layout or {}).get(o.node_id, ("p", None, None))[0]
 
     def eff(o) -> float:                 # the score selection ranks by (the nudged one)
+        if o.strong:
+            return 2.0 + o.score         # the writer pointed at this page here: always first
         return o.score - (BULLET_NUDGE if layout and tag(o) == "li" else 0.0)
 
     primary: List[TermLink] = []
@@ -675,7 +800,8 @@ def select_links(found: List[TermLink], node_order: Dict[str, int], budget: int,
     for pid, occ in by_page.items():
         top = max(eff(o) for o in occ)
         occ.sort(key=lambda o: (node_order.get(o.node_id, 0), o.start))
-        pick = next(o for o in occ if eff(o) >= top - FIRST_MENTION_SLACK)
+        pick = next((o for o in occ if o.kind == "title"), None) or next((o for o in occ if o.cue), None) or \
+            next(o for o in occ if eff(o) >= top - FIRST_MENTION_SLACK)
         primary.append(pick)
         backup.extend(o for o in occ if o is not pick)
     ranked = sorted(primary, key=lambda o: -eff(o))
@@ -714,9 +840,9 @@ def select_links(found: List[TermLink], node_order: Dict[str, int], budget: int,
             continue
         if any(not (t.start + len(t.anchor) <= a or t.start >= b) for a, b in spans_used[t.node_id]):
             continue
-        if not anchor_ok(t.anchor, t.score):
+        if t.kind != "title" and not anchor_ok(t.anchor, t.score):
             continue
-        if ADJACENT_NUDGE > 0 and beside(t) and any(
+        if ADJACENT_NUDGE > 0 and not t.strong and beside(t) and any(
                 o.score >= t.score - ADJACENT_NUDGE and not beside(o) for o in backups_of.get(t.page.id, ())):
             continue                         # a comparable mention elsewhere: it gets the link instead
         is_com = getattr(t.page, "page_type", "blog") in page_types.COMMERCIAL

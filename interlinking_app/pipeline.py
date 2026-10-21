@@ -326,7 +326,7 @@ def refresh_internal_links(
         # in the paragraph Jev picked, rewording at most 6 words if needed (always reviewed)
         if d is None or d.source not in ("fallback", "cluster") or d.target is None:
             continue
-        if d.source == "cluster":
+        if d.source == "cluster" or getattr(d, "cue", False):
             must_link.add(node.node_id)
         nodes_needing_llm.append((node, [_to_candidate(p) for p in d.targets]))
 

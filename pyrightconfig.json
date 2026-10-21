@@ -1,0 +1,4 @@
+{
+  "extraPaths": ["core", "map_app", "interlinking_app"],
+  "exclude": ["archive", "**/__pycache__", ".venv"]
+}

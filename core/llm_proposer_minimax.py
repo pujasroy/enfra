@@ -231,8 +231,9 @@ SYSTEM_PROMPT = BATCH_SYSTEM_PROMPT + SCHEMA_INSTRUCTIONS + ANCHOR_STYLE_RULES
 _CONTEXT_CHARS = 400   # surrounding-paragraph text per neighbour, so context doesn't balloon the prompt
 
 
-MUST_LINK_NOTE = ("MUST LINK: this paragraph was picked as the place to link target_post_id={pid}, a page in "
-                  "the same topic cluster as this post. Link it here: INJECTION on 1-4 existing words that name "
+MUST_LINK_NOTE = ("MUST LINK: this paragraph was picked as the place to link target_post_id={pid} (the writer "
+                  "points the reader to it here, or it is in the same topic cluster as this post). If the text "
+                  "says \"check out our guide on X\" or \"the full walkthrough: X\", link X. Otherwise: INJECTION on 1-4 existing words that name "
                   "what the page covers; if no words name it, GENERATED_INJECTION rewording at most 6 existing "
                   "words into an anchor that does. Propose nothing only if any link here would read wrong.")
 

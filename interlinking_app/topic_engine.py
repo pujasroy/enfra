@@ -267,7 +267,7 @@ def topic_order(found: List, st: SiteTopics, order: Dict[str, int], inv) -> int:
         subs = st.subs_of.get(t.page.id, [])
         fresh = [s for s in subs if s not in introduced]
         introduced.update(subs)
-        if not fresh or st.role.get(t.page.id) == "intro" or len(t.anchor.split()) < 2:
+        if not fresh or st.role.get(t.page.id) == "intro" or len(t.anchor.split()) < 2 or getattr(t, "strong", False):
             continue
         alts = getattr(t, "alts", {}) or {}
         best = None

@@ -65,6 +65,8 @@ Settings (env vars):
   JEV_FALLBACK              1                   0 = term links only, no Stage 1-3 / MiniMax fallback
   FALLBACK_MIN              0.85                Stage 3 relevance a fallback page needs
   FALLBACK_SHARE            0.30                at most this share of the link budget from fallback
+  FALLBACK_CUE_DROP         0.15                a pointer-phrase paragraph with no phrase link: this much lower
+                                                bar, first in line, and MiniMax must link the reference
   JEV_LINK_HEADINGS         0                   1 = H3-H6 headings may get term links too
   CROWD...                  see term_linker.py  crowded spots are skipped by term AND fallback links
 
@@ -113,6 +115,7 @@ QUIET = os.environ.get("JEV_QUIET", "0") == "1"
 FALLBACK = os.environ.get("JEV_FALLBACK", "1") == "1"
 FALLBACK_MIN = _env_f("FALLBACK_MIN", "0.85")
 FALLBACK_SHARE = _env_f("FALLBACK_SHARE", "0.30")
+CUE_FALLBACK_DROP = _env_f("FALLBACK_CUE_DROP", "0.15")   # "check out our guide on..." paragraphs need this much less
 LINK_HEADINGS = os.environ.get("JEV_LINK_HEADINGS", "0") == "1"
 DELTA_KEEP = _env_f("JEV_DELTA_KEEP", "0.50")
 # Stage 1 runs for any site above this many pages. Below it, every section's
@@ -161,6 +164,7 @@ class NodeDecision:
     section: int = -1                   # index of the H2 section this paragraph is in
     source: str = "fallback"            # "term" (term-first) or "fallback" (Stages 1-3)
     term_links: list = field(default_factory=list)   # term_linker.TermLink, verbatim anchors
+    cue: bool = False                   # the paragraph points the reader at a page ("check out our guide on...")
 
 
 # ==========================================================================
@@ -546,6 +550,10 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
                 return found
 
             found = [t for ts in pool.map(do_terms, linkable) for t in ts]
+            # a page's title quoted word for word: the strongest phrase match there is (no model needed)
+            titled = term_linker.title_matches(linkable, inv, exclude_ids=blocked)
+            found += titled
+            stats.title_links_found = len(titled)
             # TOPIC_PIPELINE: the site's topic map (built once per site)
             st = None
             if topic_engine.ON and self_page is not None:
@@ -571,6 +579,8 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
             # editor-style anchors: "RPA" -> "RPA tools" when the next word is the head noun
             text_of = {n.node_id: n.text for n in parsed.nodes}
             for t in chosen:
+                if t.kind == "title":
+                    continue                      # the title as written is the anchor
                 longer = term_linker.extend_to_head_noun(text_of[t.node_id], t.start, t.anchor)
                 end = t.start + len(longer)
                 clash = any(o is not t and o.node_id == t.node_id and o.start < end and o.start >= t.start
@@ -691,10 +701,14 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
                 # keep: every dead-link paragraph's answer; other paragraphs only
                 # when Jev is very sure, best first, within the fallback cap
                 keep_ids = [nid for nid in fb if nid in force]
+                # a paragraph that points the reader somewhere ("check out our guide on X") but got
+                # no phrase link there: a lower bar, first in line, and MiniMax must link it
+                text_of_fb = {n.node_id: n.text for n in fb_nodes}
+                cue_ids = {nid for nid in fb if term_linker.cue_regions(text_of_fb.get(nid, ""))}
                 strong = sorted((d for nid, d in fb.items() if nid not in force and d.target is not None
-                                 and not d.requires_review
-                                 and d.relevance.get(d.target.id, 0) >= fb_min),
-                                key=lambda d: -d.relevance[d.target.id])
+                                 and (not d.requires_review or nid in cue_ids)
+                                 and d.relevance.get(d.target.id, 0) >= fb_min - (CUE_FALLBACK_DROP if nid in cue_ids else 0)),
+                                key=lambda d: (d.node_id not in cue_ids, -d.relevance[d.target.id]))
                 # crowded spot -> skip it and take the next strong paragraph instead
                 take = max(0, min(room, fb_cap))
                 n_com = sum(1 for t in chosen if t.page.page_type in page_types.COMMERCIAL)
@@ -712,6 +726,9 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
                         d.targets = [d.target] + [p for p in d.targets[1:]
                                                   if p.page_type not in page_types.COMMERCIAL or n_com < com_max]
                     crowd.add(d.node_id)
+                    if d.node_id in cue_ids:
+                        d.cue = True
+                        stats.cue_fallback += 1
                     keep_ids.append(d.node_id)
                     take -= 1
                 for nid in keep_ids:

@@ -145,7 +145,13 @@ Editors link a short **term** to the page that explains it. So:
    - never in the opening paragraph if the page has another mention
    - a link budget of ~1 link per 100 words, at most 2 per paragraph
    - anchor rules: no comma inside, no small word at either end ("across"), no filler alone
-5. **Placement nudges** (not bans) – a mention in a bullet counts 0.10 weaker; a link right
+5. **The writer pointing at a page** wins first:
+   - a paragraph quoting a page's **title word for word** ("The full walkthrough: how to make your website
+     agent-ready") links exactly those words - titles of 4+ words, or any title right after a pointer phrase;
+   - after a **pointer phrase** ("check out our guide on X", "read our post about X", "see also: X") the
+     phrase needs a lower fit (−0.15) and that mention is used; with no phrase match there, the paragraph
+     goes first in the fallback and MiniMax must link the reference.
+6. **Placement nudges** (not bans) – a mention in a bullet counts 0.10 weaker; a link right
    next to another link (same paragraph, or the bullet after a linked bullet) moves to the
    page's next mention if that one scores within 0.10. If no link landed in the intro, the
    best intro mention is moved there. **Crowding**: at most 6 links in any ~100-word stretch.
@@ -347,6 +353,8 @@ main functions.
 | `FIRST_MENTION_SLACK` | 0.20 | a later mention wins only if this much better |
 | `TERM_BULLET_NUDGE` / `TERM_ADJACENT_NUDGE` | 0.10 / 0.10 | placement nudges |
 | `TERM_INTRO_LINK` | 1 | move the best intro mention into the intro |
+| `TERM_TITLE_WORDS` | 4 | a page's title quoted word for word (this long, or after a pointer phrase) is linked as written, first |
+| `TERM_CUE_DROP` / `FALLBACK_CUE_DROP` | 0.15 / 0.15 | after "check out our guide on X" / "the full walkthrough: X": a lower bar, and that mention wins |
 | `CROWD_SPAN` / `CROWD_MAX` | 100 / 6 | at most 6 links in ~100 words |
 | `JEV_FALLBACK` | 1 | 0 = term links only |
 | `FALLBACK_MIN` / `FALLBACK_SHARE` | 0.85 / 0.30 | fallback bar and budget share |

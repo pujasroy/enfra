@@ -31,7 +31,7 @@ from patcher import phrase_is_patchable, relocate_is_patchable
 from parser import ParsedPost
 
 MIN_ANCHOR_WORDS = 1
-MAX_ANCHOR_WORDS = 8
+MAX_ANCHOR_WORDS = 14     # a page's full title quoted in the text may be long (term_linker.title_matches)
 # At most this many new/changed links per paragraph. Was 1; real editors
 # sometimes link two terms in one paragraph, so the default is now 2.
 # Override with MAX_LINKS_PER_NODE (term_linker.py reads the same setting).
@@ -84,7 +84,7 @@ _OPS_WITH_GENERATED_TEXT = (
 # separate name (not just calling _check_anchor_length again) so the
 # rejection message is accurate about which field failed.
 GENERATED_MIN_WORDS = MIN_ANCHOR_WORDS
-GENERATED_MAX_WORDS = MAX_ANCHOR_WORDS
+GENERATED_MAX_WORDS = 8          # a MiniMax rewording stays short (titles may be longer: MAX_ANCHOR_WORDS)
 
 
 class RejectionError(Exception):
