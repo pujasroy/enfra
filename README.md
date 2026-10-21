@@ -144,7 +144,9 @@ Editors link a short **term** to the page that explains it. So:
    - each page linked once; the **first mention** wins unless a later one scores 0.20 higher
    - never in the opening paragraph if the page has another mention
    - a link budget of ~1 link per 100 words, at most 2 per paragraph
-   - anchor rules: no comma inside, no small word at either end ("across"), no filler alone
+   - anchor rules: no small word at either end ("across"), no filler alone; an anchor with a comma is
+     linked only if Jev says the whole phrase is one name in that paragraph ("Frase for SEO, Marketing,
+     and Tech" yes, "tracking, monitoring" no)
 5. **The writer pointing at a page** wins first:
    - a paragraph quoting a page's **title word for word** ("The full walkthrough: how to make your website
      agent-ready") links exactly those words - titles of 4+ words, or any title right after a pointer phrase;

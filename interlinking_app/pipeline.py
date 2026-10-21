@@ -339,15 +339,30 @@ def refresh_internal_links(
         except Exception as exc:       # MiniMax down / odd answer: keep everything that doesn't need it
             run_notes.append(f"MiniMax failed ({type(exc).__name__}: {str(exc)[:200]}) - the {len(nodes_needing_llm)} "
                              "link(s) it would have written were skipped; phrase links are unaffected.")
+        # MiniMax anchors with a comma: Jev decides whether the phrase is one name in that paragraph
+        punct_ok = set()
+        commas = [p for p in llm_proposals if any(c in (p.generated_text or p.new_anchor_text or "") for c in ",;")
+                  and term_linker.anchor_ok(p.generated_text or p.new_anchor_text or "", 1.0, punct_ok=True)
+                  and inv.get(p.target_post_id) is not None]
+        if commas:
+            try:
+                from jev_linker import JevClient
+                text_of = {n.node_id: n.text for n in parsed.nodes}
+                scores = term_linker.judge_punctuation(JevClient(stats=jev_stats), [
+                    (text_of.get(p.node_id, ""), p.generated_text or p.new_anchor_text, inv.get(p.target_post_id))
+                    for p in commas])
+                punct_ok = {id(p) for p, sc in zip(commas, scores) if sc >= term_linker.PUNCT_KEEP}
+            except Exception:             # no answer: the plain rule applies (no comma anchors)
+                punct_ok = set()
         for p in llm_proposals:
             words = len((p.generated_text or p.new_anchor_text or "").split())
             replaced = len((p.existing_plain_text or "").split()) if p.generated_text else 0
             if words > MAX_ANCHOR_WORDS:
                 pre_rejected.append((p, f"Anchor has {words} words (max {MAX_ANCHOR_WORDS}) - "
                                         "editors link short terms, not clauses."))
-            elif not term_linker.anchor_ok(p.generated_text or p.new_anchor_text or "", 1.0):
+            elif not term_linker.anchor_ok(p.generated_text or p.new_anchor_text or "", 1.0, id(p) in punct_ok):
                 pre_rejected.append((p, f"Anchor {(p.generated_text or p.new_anchor_text)!r} breaks the anchor rules "
-                                        "(comma inside, or starts / ends on a small word, or filler only)."))
+                                        "(a comma Jev didn't confirm as one name, or starts / ends on a small word, or filler only)."))
             elif replaced > MAX_REWORD_WORDS:
                 pre_rejected.append((p, f"Rewording would replace {replaced} words (max {MAX_REWORD_WORDS}) - "
                                         "only a short phrase may be reworded, never a sentence."))

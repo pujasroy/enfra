@@ -91,6 +91,7 @@ class JevStats:
     topic_moved: int = 0                # first mentions moved to the topic's introduction page
     cluster_note: str = ""              # cluster_linker: the post's cluster and what happened to each page
     title_links_found: int = 0          # places a paragraph quotes a page's title word for word
+    comma_anchors: tuple = (0, 0)       # anchors with a comma Jev checked, and how many it accepted as one name
     cue_fallback: int = 0               # pointer-phrase paragraphs ("check out our guide on...") sent to MiniMax
     cluster_links: int = 0              # cluster pages linked this run (by phrase + via MiniMax)
     cluster_targets: List[Dict] = field(default_factory=list)   # per cluster page: url, kind, fit, status
@@ -137,6 +138,8 @@ class JevStats:
         if self.title_links_found or self.cue_fallback:
             out.append(f"writer pointers: {self.title_links_found} exact page titles found, "
                        f"{self.cue_fallback} 'check out our guide on...' paragraphs sent to MiniMax")
+        if self.comma_anchors[0]:
+            out.append(f"comma anchors: {self.comma_anchors[0]} checked by Jev, {self.comma_anchors[1]} read as one name")
         if self.cluster_note:
             out.append(f"cluster: {self.cluster_note}")
         if self.crowd_moved or self.crowd_dropped:

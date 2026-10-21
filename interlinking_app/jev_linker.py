@@ -554,6 +554,15 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
             titled = term_linker.title_matches(linkable, inv, exclude_ids=blocked)
             found += titled
             stats.title_links_found = len(titled)
+            # an anchor with a comma / semicolon: Jev decides if the whole phrase is one name there
+            commas = [t for t in found if t.kind != "title" and any(c in t.anchor for c in ",;")]
+            if commas:
+                text_of_node = {n.node_id: n.text for n in parsed.nodes}
+                scores = term_linker.judge_punctuation(jev, [(text_of_node[t.node_id], t.anchor, t.page)
+                                                             for t in commas])
+                for t, sc in zip(commas, scores):
+                    t.punct_ok = sc >= term_linker.PUNCT_KEEP
+                stats.comma_anchors = (len(commas), sum(t.punct_ok for t in commas))
             # TOPIC_PIPELINE: the site's topic map (built once per site)
             st = None
             if topic_engine.ON and self_page is not None:

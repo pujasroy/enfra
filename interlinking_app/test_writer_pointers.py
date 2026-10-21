@@ -106,6 +106,18 @@ class SelectionTest(unittest.TestCase):
         chosen = tl.select_links([earlier, inside, title], order, budget=10)
         self.assertEqual([(t.node_id, t.anchor) for t in chosen], [("n35", "how to make your website agent-ready")])
 
+    def test_intro_rule_does_not_take_a_title_link_away(self):
+        # the WebMCP bug: "AI agents" in the intro also fits the page, and "the intro gets a link"
+        # used to move the page's only link there, dropping the quoted title
+        order = {"n1": 1, "n35": 35}
+        intro_mention = self.link("n1", "AI agents", 0, 1, 0.60)
+        title = tl.title_matches([node("n35", WEBMCP)], self.inv)[0]
+        other = self.link("n1", "agent readiness", 20, 3, 0.70)
+        chosen = tl.select_links([intro_mention, title, other], order, budget=10, intro={"n1"})
+        got = {(t.node_id, t.anchor) for t in chosen}
+        self.assertIn(("n35", "how to make your website agent-ready"), got)
+        self.assertIn(("n1", "agent readiness"), got, "the intro still gets a link - from another page")
+
     def test_pointer_mention_wins_over_the_first_mention(self):
         order = {"n1": 1, "n9": 9}
         first = self.link("n1", "agent readiness", 0, 3, 0.80)
@@ -128,6 +140,37 @@ class SelectionTest(unittest.TestCase):
             self.assertEqual(len(out), expect, text)
             if out:
                 self.assertTrue(out[0].cue)
+
+
+class CommaAnchorTest(unittest.TestCase):
+    """A comma inside an anchor: Jev decides whether the whole phrase is one name in that paragraph."""
+
+    class Jev:
+        def __init__(self, yes):
+            self.yes, self.asked = yes, []
+
+        def ask(self, stage, state, spec):
+            self.asked += [q["instructions"]["phrase"] for q in spec.values()]
+            return {k: {"noul": 0.9 if q["instructions"]["phrase"] in self.yes else 0.1} for k, q in spec.items()}
+
+    def test_jev_says_one_name_or_not(self):
+        inv = Inv()
+        jev = self.Jev(yes={"SEO, Marketing, and Tech"})
+        items = [("Our hub for SEO, Marketing, and Tech teams.", "SEO, Marketing, and Tech", inv.get(3)),
+                 ("We cover tracking, monitoring and alerts.", "tracking, monitoring", inv.get(3))]
+        scores = tl.judge_punctuation(jev, items)
+        self.assertEqual([s >= tl.PUNCT_KEEP for s in scores], [True, False])
+        self.assertEqual(jev.asked, ["SEO, Marketing, and Tech", "tracking, monitoring"], "one question each")
+
+    def test_confirmed_comma_anchor_can_be_linked(self):
+        inv = Inv()
+        t = tl.TermLink("n1", "SEO, Marketing, and Tech", 4, inv.get(3), 0.8, 0.5, {})
+        self.assertEqual(tl.select_links([t], {"n1": 1}, budget=5), [], "unconfirmed: the plain rule blocks it")
+        t.punct_ok = True
+        self.assertEqual([x.anchor for x in tl.select_links([t], {"n1": 1}, budget=5)], ["SEO, Marketing, and Tech"])
+
+    def test_other_anchor_rules_still_apply(self):
+        self.assertFalse(tl.anchor_ok("tracking, monitoring across", 0.9, punct_ok=True), "still can't end on 'across'")
 
 
 if __name__ == "__main__":

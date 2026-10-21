@@ -73,6 +73,8 @@ Settings (env vars):
   TERM_TITLE_WORDS      4      a paragraph quoting a page's title word for word (4+ words, or any title right
                                after a pointer phrase) links exactly those words, ahead of everything else
                                (title_matches). Up to 14 words; no Jev needed.
+  TERM_PUNCT_KEEP       0.70   an anchor with a comma / semicolon is linked only if Jev says the whole phrase is
+                               one name there (judge_punctuation); without a yes, no comma anchors
   TERM_CUE_DROP         0.15   after a pointer phrase ("check out our guide on X", "(The full walkthrough: X)",
                                "see also: X") a phrase needs this much less fit, and that mention wins for its page
   CROWD                 1      0 = no crowding rule
@@ -410,6 +412,7 @@ class TermLink:
     choice_prob: float
     alts: Dict[int, float] = field(default_factory=dict)   # every page Jev rated for this phrase: fit
     kind: str = "term"       # "term" (a phrase Jev judged) | "title" (the page's own title, word for word)
+    punct_ok: bool = False   # an anchor with a comma / semicolon that Jev confirmed is one name (judge_punctuation)
     cue: bool = False        # sits right after "check out our guide on ...", "full walkthrough: ..." etc.
 
     @property
@@ -611,17 +614,18 @@ def _acronym_like(word: str) -> bool:
     return sum(c.isupper() for c in word) >= 2 or any(c.isdigit() for c in word)
 
 
-def anchor_ok(anchor: str, score: float) -> bool:
+def anchor_ok(anchor: str, score: float, punct_ok: bool = False) -> bool:
     """
     Anchor rules learned from labelled links (TESTING.md 'True precision'):
-      - no comma / semicolon inside ("tracking, monitor")
+      - no comma / semicolon inside ("tracking, monitor") - unless Jev confirmed the whole phrase
+        is one name in that paragraph (punct_ok, from judge_punctuation)
       - never ends on a small word ("AI visibility across"), never starts
         with a preposition / joining word ("for content optimization")
       - not made only of filler ("both")
       - an ordinary one-word anchor ("refresh", "Track", "citation") needs a
         surer Jev fit (TERM_ONE_WORD_KEEP); acronyms / names don't
     """
-    if any(ch in anchor for ch in ",;"):
+    if any(ch in anchor for ch in ",;") and not punct_ok:
         return False
     words = WORD_RE.findall(anchor)
     if not words:
@@ -634,6 +638,38 @@ def anchor_ok(anchor: str, score: float) -> bool:
     if len(words) == 1 and not _acronym_like(words[0]) and score < ONE_WORD_KEEP:
         return False
     return True
+
+
+# --------------------------------------------------------------------------
+# Anchors with a comma: Jev decides
+# --------------------------------------------------------------------------
+PUNCT_KEEP = _f("TERM_PUNCT_KEEP", "0.70")
+Q_PUNCT = ("In `paragraph`, is `phrase` one name for a single thing that `page` is about, so the whole "
+           "phrase - commas included - reads naturally as one link? Answer no if the comma joins words "
+           "from two separate items of a list or two separate thoughts.")
+PUNCT_TRUE = "One name or title, commas included (e.g. a product or guide called 'SEO, Content, and Ads')"
+PUNCT_FALSE = "The comma separates different items or ideas; as one link the phrase would read wrong"
+
+
+def judge_punctuation(jev, items: List[Tuple[str, str, object]], stage: str = "terms") -> List[float]:
+    """
+    items: (paragraph text, anchor, target page). Only for anchors containing ',' or ';' - the one
+    case the plain anchor rules can't settle: "tracking, monitoring" straddling a list is wrong,
+    "Frase for SEO, Marketing, and Tech" is a name. One Jev yes/no each (cached like every answer).
+    Returns the yes-score per item (0-1); PUNCT_KEEP and above counts as one name.
+    """
+    spec = {}
+    for i, (text, anchor, page) in enumerate(items):
+        kind = page_types.label(getattr(page, "page_type", "blog"))
+        spec[f"q{i}"] = {"type": "noul", "criteria": {"true": PUNCT_TRUE, "false": PUNCT_FALSE},
+                         "instructions": {"paragraph": text[:2000], "phrase": anchor,
+                                          "page": {"title": page.title, **({"page_type": kind} if kind else {})},
+                                          "question": Q_PUNCT}}
+    ans = {}
+    keys = list(spec)
+    for s in range(0, len(keys), 32):
+        ans.update(jev.ask(stage, {"task": "is this phrase one name?"}, {k: spec[k] for k in keys[s:s + 32]}))
+    return [ans.get(f"q{i}", {}).get("noul", 0.0) for i in range(len(items))]
 
 
 def link_budget(nodes) -> int:
@@ -840,7 +876,7 @@ def select_links(found: List[TermLink], node_order: Dict[str, int], budget: int,
             continue
         if any(not (t.start + len(t.anchor) <= a or t.start >= b) for a, b in spans_used[t.node_id]):
             continue
-        if t.kind != "title" and not anchor_ok(t.anchor, t.score):
+        if t.kind != "title" and not anchor_ok(t.anchor, t.score, t.punct_ok):
             continue
         if ADJACENT_NUDGE > 0 and not t.strong and beside(t) and any(
                 o.score >= t.score - ADJACENT_NUDGE and not beside(o) for o in backups_of.get(t.page.id, ())):
@@ -863,8 +899,11 @@ def select_links(found: List[TermLink], node_order: Dict[str, int], budget: int,
     # the intro gets a link: editors almost always link the paragraph that
     # introduces the topic. Move (or add) the best intro mention there.
     if INTRO_LINK and intro and not any(t.node_id in intro for t in chosen):
+        # never at the cost of a link the writer pointed at (an exact title, "check out our guide on...")
+        pinned = {c.page.id for c in chosen if c.strong}
         cands = [t for t in found if t.node_id in intro and t.node_id != opening and t.score >= TERM_KEEP
-                 and anchor_ok(t.anchor, t.score) and per_node[t.node_id] < MAX_LINKS_PER_NODE
+                 and t.page.id not in pinned
+                 and anchor_ok(t.anchor, t.score, t.punct_ok) and per_node[t.node_id] < MAX_LINKS_PER_NODE
                  and not (commercial_max is not None and n_commercial >= commercial_max
                           and getattr(t.page, "page_type", "blog") in page_types.COMMERCIAL
                           and t.page.id not in {c.page.id for c in chosen})]
