@@ -291,37 +291,73 @@ def _mock_topics(pages) -> List[Dict]:
             for i, w in enumerate(common[5:5 + max(8, min(30, len(pages) // 6))])]
 
 
-def _stream_minimax(mm, prompt: str, job: MapJob, attempts: int = 3) -> str:
+def _json_in(text: str, key: str) -> Optional[Dict]:
+    """The JSON object holding `key` in a model's reply (it may sit among other text)."""
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
+    starts = [m.start() for m in re.finditer(r"\{\s*\"" + re.escape(key) + r"\"", text)] or \
+             [i for i in range(len(text)) if text[i] == "{"][:1]
+    for st in reversed(starts):                         # the last full answer wins
+        end = text.rfind("}")
+        while end > st:
+            try:
+                data = json.loads(text[st:end + 1])
+                if isinstance(data, dict) and key in data:
+                    return data
+                break
+            except ValueError:
+                end = text.rfind("}", st, end)
+    return None
+
+
+def _stream_minimax(mm, prompt: str, job: MapJob, attempts: int = 3, system: str = None,
+                    key: str = "topics", what: str = "naming the topics") -> Dict:
     """
-    One MiniMax answer, streamed. MiniMax thinks before it writes, and a long topic list can
-    take minutes: a plain request is cut off after the client's timeout and retried from
-    scratch. Streaming keeps the connection busy and shows live progress on the screen.
+    One MiniMax answer, streamed, parsed as a JSON object holding `key`. MiniMax thinks before
+    it writes, and a long topic list can take minutes: a plain request is cut off after the
+    client's timeout, while streaming keeps the connection busy and shows live progress.
+    Some MiniMax models put the answer inside their reasoning, or spend the whole output budget
+    thinking: the JSON is looked for in both, and a try without an answer is repeated (the
+    retry asks for less thinking).
     """
     client = mm._get_client().with_options(timeout=900.0)
-    last = None
+    problem = ""
     for attempt in range(1, attempts + 1):
-        t0, thought, out = time.time(), 0, []
+        t0, reasoning, out, finish = time.time(), [], [], None
+        extra = {"extra_body": {"reasoning_effort": "low"}} if attempt == 2 else {}
         try:
             stream = client.chat.completions.create(
                 model=mm.MINIMAX_MODEL, temperature=0.1, max_tokens=mm._MAX_OUTPUT_TOKENS, stream=True,
-                messages=[{"role": "system", "content": NAMING_SYSTEM}, {"role": "user", "content": prompt}])
+                messages=[{"role": "system", "content": system or NAMING_SYSTEM}, {"role": "user", "content": prompt}],
+                **extra)
             for chunk in stream:
                 if not chunk.choices:
                     continue
-                d = chunk.choices[0].delta
-                thought += len(getattr(d, "reasoning_content", None) or "")
+                c = chunk.choices[0]
+                finish = getattr(c, "finish_reason", None) or finish
+                d = c.delta
+                r = getattr(d, "reasoning_content", None) or ""
+                if r:
+                    reasoning.append(r)
                 if d.content:
                     out.append(d.content)
                 written = sum(len(x) for x in out)
-                job.stage = (f"MiniMax is naming the topics: {round(time.time() - t0)}s, "
-                             + (f"{written:,} characters of the topic list written" if written > 200 or not thought
-                                else "thinking"))
-            return "".join(out)
+                job.stage = (f"MiniMax is {what}: {round(time.time() - t0)}s, "
+                             + (f"{written:,} characters written" if written > 200 or not reasoning else "thinking"))
         except Exception as exc:          # dropped connection, 5xx, rate limit: start that answer again
-            last = exc
-            job.log(f"MiniMax answer interrupted ({type(exc).__name__}), retry {attempt}/{attempts}")
+            problem = f"{type(exc).__name__}: {str(exc)[:160]}"
+            job.log(f"MiniMax answer interrupted ({problem}), retry {attempt}/{attempts}")
             time.sleep(5 * attempt)
-    raise ValueError(f"MiniMax didn't answer ({type(last).__name__}: {str(last)[:120]}). Try again in a minute.")
+            continue
+        content, thought = "".join(out), "".join(reasoning)
+        data = _json_in(content, key) or _json_in(thought, key)
+        if data is not None:
+            return data
+        problem = (f"its answer had no JSON (finish_reason={finish}, {len(content):,} characters of answer, "
+                   f"{len(thought):,} of thinking; it began: {content.strip()[:160]!r})")
+        job.log(f"MiniMax answered without the list - {problem}; retry {attempt}/{attempts}")
+        time.sleep(3)
+    raise ValueError(f"MiniMax ({mm.MINIMAX_MODEL}) didn't return the list while {what}: {problem}. "
+                     "Try again in a minute; if it keeps happening, the model may have changed.")
 
 
 def name_topics(job: MapJob, host: str, pages: List[Dict]) -> List[Dict]:
@@ -339,9 +375,7 @@ def name_topics(job: MapJob, host: str, pages: List[Dict]) -> List[Dict]:
         return ((f"[{kind}] " if kind else "") + p["title"] + (f" — {p['meta'][:200]}" if p["meta"] else ""))[:160]
 
     def ask(prompt):
-        text = _stream_minimax(mm, prompt, job)
-        text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
-        return json.loads(text[text.find("{"): text.rfind("}") + 1])
+        return _stream_minimax(mm, prompt, job)
     data = ask(f"Website: {host}\nUse at most {n_sub} subtopics in total (a hard limit).\n\nPage titles:\n"
                + "\n".join(f"- {line(p)}" for p in rows))
     topics = _flat(data)
@@ -582,23 +616,11 @@ def _propose_subtopics(job, host: str, m: Dict, pages: List[Dict]) -> List[Dict]
     lines.append("\nNew pages that fit no existing subtopic:")
     for k, p in enumerate(pages[:60]):
         lines.append(f"{k}. {p['title']}" + (f" — {p['meta'][:160]}" if p.get("meta") else ""))
-    client = mm._get_client().with_options(timeout=900.0)
-    text = ""
-    for attempt in range(3):
-        try:
-            r = client.chat.completions.create(
-                model=mm.MINIMAX_MODEL, temperature=0.1, max_tokens=mm._MAX_OUTPUT_TOKENS,
-                messages=[{"role": "system", "content": NEW_SUBTOPIC_SYSTEM},
-                          {"role": "user", "content": f"Website: {host}\n" + "\n".join(lines)}])
-            text = r.choices[0].message.content or ""
-            break
-        except Exception as exc:          # dropped connection, 5xx, rate limit
-            job.log(f"MiniMax (new subtopics) interrupted ({type(exc).__name__}), retry {attempt + 1}/3")
-            time.sleep(5 * (attempt + 1))
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
     try:
-        data = json.loads(text[text.find("{"): text.rfind("}") + 1])
-    except ValueError:
+        data = _stream_minimax(mm, f"Website: {host}\n" + "\n".join(lines), job, system=NEW_SUBTOPIC_SYSTEM,
+                               key="new", what="naming a new subtopic")
+    except ValueError as exc:          # no answer: the pages stay without a subtopic this time
+        job.log(str(exc))
         return []
     known = {t["name"].lower() for t in m["topics"]}
     out = []

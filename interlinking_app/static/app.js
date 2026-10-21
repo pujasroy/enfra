@@ -495,6 +495,7 @@
     $("copy").hidden = false;
     $("scroll-cue").hidden = false;
     renderSummary(job);
+    if ((job.notes || []).length) $("summary").append(el("p", "run-note", job.notes.join(" ")));
     const edits = job.edits || [];
     renderEdits($("edits-cluster"), $("edits-cluster-summary"), "Cluster links", edits.filter((e) => e.route === "cluster"));
     renderEdits($("edits-para"), $("edits-para-summary"), "Paragraph matches", edits.filter((e) => e.route !== "cluster"));

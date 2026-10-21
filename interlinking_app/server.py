@@ -454,6 +454,7 @@ def _run(job: Job):
         "after_html": after,
         "after_html_clean": res.new_html,
         "edits": edits,
+        "notes": res.notes,
         "safety_passed": res.safety_check_passed,
         "needs_review": res.requires_review,
         "summary": {

@@ -107,10 +107,10 @@ class TopicMapsTest(unittest.TestCase):
             text = tm._stream_minimax(mm, "prompt", job)
         finally:
             tm.time.sleep = orig
-        self.assertEqual(text, answer)
+        self.assertEqual(text, json.loads(answer.split("</think>")[1]), "parsed from the streamed pieces")
         self.assertEqual(len(calls), 2)
         self.assertIn("interrupted", " ".join(job.lines))
-        self.assertIn("characters of the topic list written", job.stage)
+        self.assertIn("characters written", job.stage)
 
     def test_fetch_failure_is_readable(self):
         tm.build_from_pages(tm.MapJob("map", "example.com", ""), "example.com", SITE, [dict(p) for p in PAGES], [])
@@ -153,6 +153,56 @@ class TopicMapsTest(unittest.TestCase):
         self.assertEqual(c.get("/api/config").status_code, 200)
         self.assertEqual(c.get("/api/maps").status_code, 200)
         self.assertEqual(c.post("/api/jobs", json={"html": "x"}).status_code, 405, "no link-refresh API here")
+
+
+class MiniMaxReplyTest(unittest.TestCase):
+    """MiniMax's reply shapes: the topic list in the answer, only in its thinking, or missing."""
+
+    def _mm(self, replies):
+        import types
+
+        def chunk(content="", reasoning="", finish=None):
+            d = types.SimpleNamespace(content=content, reasoning_content=reasoning)
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(delta=d, finish_reason=finish)])
+        calls = []
+
+        class Completions:
+            def create(self, **kw):
+                calls.append(kw)
+                r = replies[len(calls) - 1]
+                if isinstance(r, Exception):
+                    raise r
+                return iter([chunk(reasoning=r.get("thinking", "")), chunk(content=r.get("answer", ""), finish="stop")])
+        client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=Completions()),
+                                       with_options=lambda **k: client)
+        mm = types.SimpleNamespace(_get_client=lambda: client, MINIMAX_MODEL="m", _MAX_OUTPUT_TOKENS=100)
+        return mm, calls
+
+    def setUp(self):
+        self._sleep, tm.time.sleep = tm.time.sleep, lambda s: None
+
+    def tearDown(self):
+        tm.time.sleep = self._sleep
+
+    def test_list_in_the_answer(self):
+        mm, calls = self._mm([{"answer": 'Sure: {"topics": [{"name": "SEO"}]}'}])
+        self.assertEqual(tm._stream_minimax(mm, "p", tm.MapJob("map", "x", ""))["topics"][0]["name"], "SEO")
+
+    def test_list_only_in_the_thinking(self):
+        mm, calls = self._mm([{"thinking": 'final: {"topics": [{"name": "GEO"}]}', "answer": ""}])
+        self.assertEqual(tm._stream_minimax(mm, "p", tm.MapJob("map", "x", ""))["topics"][0]["name"], "GEO")
+
+    def test_empty_answer_is_retried_with_less_thinking(self):
+        mm, calls = self._mm([{"answer": ""}, {"answer": '{"topics": []}'}])
+        self.assertEqual(tm._stream_minimax(mm, "p", tm.MapJob("map", "x", "")), {"topics": []})
+        self.assertEqual(calls[1].get("extra_body"), {"reasoning_effort": "low"})
+
+    def test_never_a_list_says_what_came_back(self):
+        mm, _ = self._mm([{"answer": "Sorry, I can't."}, ConnectionError("x"), {"answer": ""}])
+        with self.assertRaises(ValueError) as e:
+            tm._stream_minimax(mm, "p", tm.MapJob("map", "x", ""))
+        self.assertIn("didn't return the list", str(e.exception))
+        self.assertNotIn("Expecting value", str(e.exception))
 
 
 if __name__ == "__main__":

@@ -251,6 +251,7 @@ button { font: inherit; cursor: pointer; border-radius: var(--radius-field); }
 .stat b { font-size: 22px; line-height: 1.2; }
 .stat span { color: var(--ink-soft); font-size: 13px; }
 .stat.review b { color: var(--amber); }
+.run-note { flex-basis: 100%; margin: 4px 0 0; padding: 8px 12px; border-radius: var(--radius-field); background: var(--amber-bg); color: var(--amber); font-size: 14px; }
 .stat.cl b { color: var(--cl-ink); }
 .stat.pm b { color: var(--mark-ink); }
 

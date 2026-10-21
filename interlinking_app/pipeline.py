@@ -330,9 +330,16 @@ def refresh_internal_links(
             must_link.add(node.node_id)
         nodes_needing_llm.append((node, [_to_candidate(p) for p in d.targets]))
 
+    run_notes: List[str] = []
+    llm_proposals: List[LinkProposal] = []
     if nodes_needing_llm:
         extra = {"must_link": must_link} if must_link else {}
-        for p in propose_edits_for_nodes_batch(nodes_needing_llm, all_nodes_in_order=parsed.nodes, **extra):
+        try:
+            llm_proposals = propose_edits_for_nodes_batch(nodes_needing_llm, all_nodes_in_order=parsed.nodes, **extra)
+        except Exception as exc:       # MiniMax down / odd answer: keep everything that doesn't need it
+            run_notes.append(f"MiniMax failed ({type(exc).__name__}: {str(exc)[:200]}) - the {len(nodes_needing_llm)} "
+                             "link(s) it would have written were skipped; phrase links are unaffected.")
+        for p in llm_proposals:
             words = len((p.generated_text or p.new_anchor_text or "").split())
             replaced = len((p.existing_plain_text or "").split()) if p.generated_text else 0
             if words > MAX_ANCHOR_WORDS:
@@ -409,6 +416,7 @@ def refresh_internal_links(
         jev_decisions=decisions,
         inventory_delta=delta.summary(),
         inventory=inv,
+        notes=run_notes,
     )
 
     if dry_run or requires_review:

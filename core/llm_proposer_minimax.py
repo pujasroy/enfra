@@ -417,6 +417,10 @@ def _call_minimax_for_batch(batch, all_nodes_in_order, must_link=None):
     choice = _call_with_retry(user_prompt, SYSTEM_PROMPT).choices[0]
     raw = choice.message.content or ""
     finish = getattr(choice, "finish_reason", "unknown")
+    # some MiniMax models put the whole answer inside their reasoning: use it from there
+    thought = getattr(choice.message, "reasoning_content", None) or ""
+    if '"proposals"' not in raw and '"proposals"' in thought:
+        raw = thought[thought.rfind('{"proposals"'):] if '{"proposals"' in thought else thought
     fix = (f"Lower MINIMAX_MAX_PROMPT_TOKENS_PER_REQUEST ({_MAX_PROMPT_TOKENS_PER_REQUEST}) for smaller "
            f"batches and/or raise MINIMAX_MAX_OUTPUT_TOKENS ({_MAX_OUTPUT_TOKENS}).")
     if not raw.strip():
