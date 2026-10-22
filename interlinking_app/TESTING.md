@@ -59,7 +59,7 @@ link selection at several thresholds from those saved scores - no API calls:
 ```bash
 python3 run_case.py --sweep v4        # pooled across every case that has a report_v4.json
 ```
-Pick the `TERM_KEEP` / `LINK_DENSITY` row with the recall / precision balance you
+Pick the `TERM_KEEP` / `LINK_CEILING` row with the recall / precision balance you
 want, then set it in `.env` (e.g. `TERM_KEEP=0.55`). Each setting is shown with the
 crowding rule off and on; "crowded spots" counts linked paragraphs that break the
 rule - ours, and the editors' real links measured the same way.
@@ -126,7 +126,7 @@ Miss reasons point at the knob to turn:
 |---|---|
 | term - real page scored below the bar | `TERM_KEEP` (default 0.55 - check with `--sweep`) |
 | term - found, real page not among its candidates | `TERM_MAX_CANDIDATES` (default 12), better titles (`enrich`) |
-| term - passed but lost to budget / another page | `LINK_DENSITY`, `MAX_LINKS_PER_NODE` |
+| term - passed but lost to the ceiling / another page | `LINK_CEILING`, `MAX_LINKS_PER_NODE` |
 | no term match | the anchor isn't in any page's title/slug - site anchors help on real sites |
 | heading | `JEV_LINK_HEADINGS=1` |
 | fallback - ... | `JEV_FALLBACK`, `FALLBACK_MIN`, `FALLBACK_SHARE` |
@@ -148,7 +148,7 @@ for the answer key.
    another order or form ("automated workflows" finds "workflow automation", `TERM_VARIANTS`);
    anchors extend to their head noun ("RPA" -> "RPA tools", `ANCHOR_HEAD_NOUNS`); Jev judges
    term -> page (one call per paragraph); the best links across the post are kept within a
-   budget (`LINK_DENSITY` links per 100 words), each page once, first mention preferred,
+   anti-spam ceiling only (`LINK_CEILING`, 2 links per 100 words) - the quality bars decide the count - each page once, first mention preferred,
    up to `MAX_LINKS_PER_NODE` per paragraph. These are deterministic INJECTION edits.
    **Crowding:** a link never lands where the text is already piled up - counting the
    links already there (external, CTA, citations) too: at most 6 links in any ~100-word
@@ -195,7 +195,7 @@ hand per site.
   as before, so a blog-only site keeps its cached Jev answers.
 
 **Defaults, per client override** (`inventory/<site>_settings.json`, see `site_settings.py`):
-- every page competes on the same terms - Jev's fit, the link budget, crowding,
+- every page competes on the same terms - Jev's fit, the anti-spam ceiling, crowding,
   one link per page - whatever its type. No quota: a page published to be
   linked to must not lose to one. (`commercial_max` caps product / solution /
   use-case / integration / comparison / home links, but only if a client sets it.)

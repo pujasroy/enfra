@@ -33,8 +33,8 @@ asking "which page fits this paragraph?" and then hunting for anchor text:
      over the pages that carry it ("which page is the main explainer of
      'machine learning' here?") plus one Noul per page (absolute yes/no).
   4. SELECT (code): best-scoring term->page pairs across the post, each page
-     once, first mention preferred, at most N per paragraph, within a link
-     budget derived from the post's length.
+     once, first mention preferred, at most N per paragraph. Every link that
+     clears the bars goes in; a loose ceiling (LINK_CEILING) only stops spam.
   5. SPREAD (code): if a link's spot is already crowded - counting the
      links already in the post too - it moves to the page's next mention, or
      gives way to the next-best link elsewhere (class Crowding).
@@ -49,7 +49,10 @@ Settings (env vars):
   TERM_MAX_SPANS        8      terms judged per paragraph
   TERM_MAX_DF_SINGLE    12     a one-word term shared by more pages than this is too vague
   TERM_MAX_DF_MULTI     40     same, for multi-word terms
-  LINK_DENSITY          1.0    link budget: links per 100 words of the post
+  LINK_CEILING          2.0    anti-spam ceiling only: never more than this many links per 100 words.
+                               How many links a post gets is decided by the quality bars (TERM_KEEP,
+                               one link per page, MAX_LINKS_PER_NODE, crowding) - not by a quota.
+                               (LINK_DENSITY, the old name, still works as an override.)
   MAX_LINKS_PER_NODE    2      links per paragraph
   FIRST_MENTION_SLACK   0.20   a later mention only wins if it scores this much higher
   TERM_SKIP_OPENING     1      never link in the post's opening paragraph if the page has another mention
@@ -114,7 +117,7 @@ MAX_CANDIDATES = _i("TERM_MAX_CANDIDATES", "12")
 MAX_SPANS = _i("TERM_MAX_SPANS", "8")
 MAX_DF_SINGLE = _i("TERM_MAX_DF_SINGLE", "12")
 MAX_DF_MULTI = _i("TERM_MAX_DF_MULTI", "40")
-LINK_DENSITY = _f("LINK_DENSITY", "1.0")
+LINK_CEILING = _f("LINK_CEILING", os.environ.get("LINK_DENSITY", "2.0"))
 MAX_LINKS_PER_NODE = _i("MAX_LINKS_PER_NODE", "2")
 FIRST_MENTION_SLACK = _f("FIRST_MENTION_SLACK", "0.20")
 # Placement nudges (not bans): a link in a bullet, or right next to another link,
@@ -688,8 +691,10 @@ def judge_punctuation(jev, items: List[Tuple[str, str, object]], stage: str = "t
 
 
 def link_budget(nodes) -> int:
+    """The most links a post may get - a loose anti-spam ceiling, not a target. Every link that clears
+    the quality bars is placed until this is reached (rarely: 1 link per 50 words by default)."""
     words = sum(len(n.text.split()) for n in nodes)
-    return max(1, math.ceil(words * LINK_DENSITY / 100))
+    return max(1, math.ceil(words * LINK_CEILING / 100))
 
 
 _HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
@@ -927,7 +932,7 @@ def select_links(found: List[TermLink], node_order: Dict[str, int], budget: int,
             had = [c for c in chosen if c.page.id == best.page.id]
             chosen = [c for c in chosen if c.page.id != best.page.id]
             if not had and len(chosen) >= budget and chosen:
-                chosen.remove(min(chosen, key=lambda c: c.score))      # stay within the budget
+                chosen.remove(min(chosen, key=lambda c: c.score))      # stay within the ceiling
             chosen.append(best)
     chosen.sort(key=lambda t: (node_order.get(t.node_id, 0), t.start))
     return chosen

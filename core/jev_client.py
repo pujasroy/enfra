@@ -132,7 +132,7 @@ class JevStats:
         out.append(f"total   {sum(self.calls.values()):>4} calls  {self.total_tokens:>10,} tokens  "
                    f"${self.cost:.4f}   ({self.cached_answers} answers from cache, free)")
         out.append(f"links: {self.term_links} term links ({self.terms_judged} terms judged) + "
-                   f"{self.fallback_links} fallback picks, budget {self.link_budget}")
+                   f"{self.fallback_links} fallback picks, ceiling {self.link_budget}")
         if self.topic_note:
             out.append(f"topics: {self.topic_note}; {self.topic_moved} first mentions moved to the topic's introduction")
         if self.title_links_found or self.cue_fallback:

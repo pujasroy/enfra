@@ -11,7 +11,7 @@ TWO ROUTES
   A  TERM LINKS (first, for every paragraph) - term_linker.py
        find page terms verbatim in the text -> Jev judges which page each term
        should link -> select_links picks the best set for the whole post
-       (one link per page, first mention, link budget, placement nudges).
+       (one link per page, first mention, anti-spam ceiling, placement nudges).
        With TOPIC_PIPELINE=1, topic_engine.topic_order then moves a subtopic's
        first plain mention to its introduction page.
   C  CLUSTER LINKS (TOPIC_PIPELINE=1) - cluster_linker.py
@@ -28,7 +28,7 @@ TWO ROUTES
        Stage 3  per PARAGRAPH: one Noul per finalist (yes/no relevance) + one Choice
                 over finalists + "none" -> the pick.
        A fallback link needs relevance >= FALLBACK_MIN and may use at most
-       FALLBACK_SHARE of the link budget. MiniMax later writes its anchor.
+       FALLBACK_SHARE of the link ceiling. MiniMax later writes its anchor.
 
 JEV'S THREE ANSWER TYPES (core/jev_client.py)
   Choice  pick one option, with a probability per option
@@ -64,7 +64,7 @@ Settings (env vars):
   JEV_QUIET                 0                   1 = no progress lines
   JEV_FALLBACK              1                   0 = term links only, no Stage 1-3 / MiniMax fallback
   FALLBACK_MIN              0.85                Stage 3 relevance a fallback page needs
-  FALLBACK_SHARE            0.30                at most this share of the link budget from fallback
+  FALLBACK_SHARE            0.30                at most this share of the link ceiling from fallback
   FALLBACK_CUE_DROP         0.15                a pointer-phrase paragraph with no phrase link: this much lower
                                                 bar, first in line, and MiniMax must link the reference
   JEV_LINK_HEADINGS         0                   1 = H3-H6 headings may get term links too
@@ -531,7 +531,7 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
             # ---------------- 1. term-first
             index = term_linker.TermIndex(inv, exclude_ids=sorted(blocked), site_anchors=site_anchors)
             say(f"term index: {len(index.terms):,} terms from {len(inv.pages):,} pages; "
-                f"{len(linkable)} paragraphs, budget {budget} links, {CONCURRENCY} calls at a time")
+                f"{len(linkable)} paragraphs, ceiling {budget} links, {CONCURRENCY} calls at a time")
 
             def do_terms(n):
                 spans = index.find_spans(n)

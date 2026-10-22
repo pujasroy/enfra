@@ -350,7 +350,7 @@ main functions.
 |---|---|---|
 | `TERM_KEEP` | 0.55 | Jev fit a term link needs |
 | `TERM_ONE_WORD_KEEP` | 0.63 | … for an ordinary one-word anchor |
-| `LINK_DENSITY` | 1.0 | link budget, links per 100 words |
+| `LINK_CEILING` | 2.0 | anti-spam ceiling only (links per 100 words); the quality bars decide how many links a post gets. `LINK_DENSITY` still works as the old name |
 | `MAX_LINKS_PER_NODE` | 2 | links per paragraph |
 | `FIRST_MENTION_SLACK` | 0.20 | a later mention wins only if this much better |
 | `TERM_BULLET_NUDGE` / `TERM_ADJACENT_NUDGE` | 0.10 / 0.10 | placement nudges |
