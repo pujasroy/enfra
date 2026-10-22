@@ -64,6 +64,7 @@ class CaseWP:
         return [{"id": pid, "link": p["url"], "title": {"rendered": p["title"]},
                  "excerpt": {"rendered": p.get("excerpt", "")}, "modified": p.get("modified", ""),
                  "status": p.get("status", "publish"), "meta_description": p.get("meta_description", ""),
+                 "_outline": p.get("outline", ""),
                  **({"_page_type": p["page_type"]} if p.get("page_type") else {})}
                 for pid, p in self.posts.items()]
 

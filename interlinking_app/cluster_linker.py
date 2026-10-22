@@ -114,7 +114,8 @@ def _rate(jev, post_state: Dict, pids: List[int], inv) -> Dict[int, float]:
         spec[f"p{pid}"] = {"type": "noul",
                            "criteria": {"true": "Same subject - a reader of the article would want this page next",
                                         "false": "A different subject, or only loosely connected"},
-                           "instructions": {"page": tm._page_obj(p.title, p.meta or "", getattr(p, "page_type", "")),
+                           "instructions": {"page": tm._page_obj(p.title, p.meta or "", getattr(p, "page_type", ""),
+                                                                 getattr(p, "outline", "")),
                                             "question": "Is `page` closely related to `article`?"}}
     if not spec:
         return {}
@@ -166,7 +167,7 @@ def _pick_paragraph(jev, post_state: Dict, t: ClusterTarget, options) -> Optiona
     crit["none"] = "No paragraph talks about what the page covers"
     p = t.page
     q = {"type": "choice", "criteria": crit, "instructions": {
-        "page": tm._page_obj(p.title, p.meta or "", getattr(p, "page_type", "")),
+        "page": tm._page_obj(p.title, p.meta or "", getattr(p, "page_type", ""), getattr(p, "outline", "")),
         "question": "In which paragraph of `article` would a link to `page` fit most naturally, "
                     "because the paragraph talks about what `page` covers?"}}
     ch = tm._ask(jev, "cluster", post_state, {"q": q}).get("q", {}).get("choice")

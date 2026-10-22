@@ -118,9 +118,12 @@ def page_id(url: str) -> str:
     return hashlib.sha1(mtc.norm(url).lower().encode()).hexdigest()[:12]
 
 
-def _page_obj(title, meta, ptype) -> dict:
+def _page_obj(title, meta, ptype, outline: str = "") -> dict:
+    """A page as Jev sees it. `outline` (its headings + opening, sitemap_source.page_outline) only
+    where Jev judges one page at a time - never in a long list of pages."""
     kind = page_types.label(ptype)
-    return {"title": title, **({"summary": meta[:200]} if meta else {}), **({"page_type": kind} if kind else {})}
+    return {"title": title, **({"summary": meta[:200]} if meta else {}), **({"page_type": kind} if kind else {}),
+            **({"outline": outline} if outline else {})}
 
 
 def _est(obj) -> int:
@@ -254,7 +257,7 @@ def read_site(job: MapJob, site: str, sitemaps: List[str]) -> List[Dict]:
     for u, t in typed:
         m = metas.get(u, {})
         pages.append({"url": u, "title": m.get("title") or sitemap_source.slug_title(u),
-                      "meta": m.get("meta", ""), "type": t})
+                      "meta": m.get("meta", ""), "outline": m.get("outline", ""), "type": t})
     return pages
 
 
@@ -408,7 +411,8 @@ def sort_pages(job: MapJob, host: str, pages: List[Dict], broads: List[str], top
     crit = {f"b{i}": b for i, b in enumerate(broads)}
     crit["none"] = "None of these (company, legal, login or pricing page, or another subject)"
     spec = {f"p{i}": {"type": "choice", "criteria": crit,
-                      "instructions": {"page": _page_obj(pages[i]["title"], pages[i]["meta"], pages[i]["type"]),
+                      "instructions": {"page": _page_obj(pages[i]["title"], pages[i]["meta"], pages[i]["type"],
+                                                         pages[i].get("outline", "")),
                                        "question": "Which subject in `subjects` is `page` mainly about?"}}
             for i in todo}
     a1 = _batched(jev, "sort", state, spec)
@@ -434,7 +438,8 @@ def sort_pages(job: MapJob, host: str, pages: List[Dict], broads: List[str], top
         crit = {f"s{t}": topics[t]["name"] for t in subs}
         crit["none"] = "None of these subtopics"
         spec = {f"p{i}": {"type": "choice", "criteria": crit,
-                          "instructions": {"page": _page_obj(pages[i]["title"], pages[i]["meta"], pages[i]["type"]),
+                          "instructions": {"page": _page_obj(pages[i]["title"], pages[i]["meta"], pages[i]["type"],
+                                                             pages[i].get("outline", "")),
                                            "question": "Which subtopic in `subtopics` is `page` mainly about?"}}
                 for i, _ in items}
         ans = _batched(jev, "sort", state, spec)
@@ -504,12 +509,17 @@ ROLES = {
 COMMERCIAL_TYPES = {"product / feature page", "solution page", "use-case page", "integration page", "home page"}
 
 
-def assign_roles(m: Dict, jev=None, only: Optional[Iterable[int]] = None) -> List[str]:
+def assign_roles(m: Dict, jev=None, only: Optional[Iterable[int]] = None,
+                 outlines: Optional[Dict[str, str]] = None) -> List[str]:
     """
     One Jev Choice per page with a subtopic: which role it plays. Product-type pages need no
     question. Returns one role per page - or, with only=[row indexes], one per listed row.
+    `outlines` ({url: outline}; default: the site's page cache) - the intro page becomes the
+    cluster's hub, so Jev reads what the page covers, not just its title.
     """
     jev = jev or jl.JevClient()
+    if outlines is None:
+        outlines = sitemap_source.cached_outlines(m.get("host", "")) if sitemap_source.OUTLINES else {}
     rows = list(only) if only is not None else list(range(len(m["pages"])))
     out = [""] * len(m["pages"])
     spec = {}
@@ -520,9 +530,11 @@ def assign_roles(m: Dict, jev=None, only: Optional[Iterable[int]] = None) -> Lis
         if label in COMMERCIAL_TYPES:
             out[i] = "product"
             continue
+        o = outlines.get(url, "")
         spec[f"p{i}"] = {"type": "choice", "criteria": dict(ROLES), "instructions": {
-            "page": {"title": title, **({"page_type": label} if label else {})},
-            "question": "What kind of page is `page`, judging by its title?"}}
+            "page": {"title": title, **({"page_type": label} if label else {}), **({"outline": o} if o else {})},
+            "question": ("What kind of page is `page`, judging by its title and outline?" if o else
+                         "What kind of page is `page`, judging by its title?")}}
     if spec:
         ans = _batched(jev, "roles" if "roles" in jev.stats.tokens else "stage3", {"task": "page roles"}, spec)
         for k, a in ans.items():
@@ -596,7 +608,9 @@ def place_pages(host: str, m: Dict, new_pages: List[Dict], jev, job: Optional["M
             roles.append("")
     if roles is not None:          # roles for the new rows only (one cheap Jev question each)
         new_rows = range(len(m["pages"]) - len(pages), len(m["pages"]))
-        for i, r in zip(new_rows, assign_roles(m, jev, only=new_rows)):
+        for i, r in zip(new_rows, assign_roles(m, jev, only=new_rows, outlines={
+                **(sitemap_source.cached_outlines(host) if sitemap_source.OUTLINES else {}),
+                **{p["url"]: p["outline"] for p in pages if p.get("outline")}})):
             roles[i] = r
     m.setdefault("updates", []).append({"date": time.strftime("%Y-%m-%d %H:%M"), **report,
                                         "pages": [p["url"] for p in pages]})
@@ -642,9 +656,10 @@ def _join_new_subtopic(jev, host: str, m: Dict, si: int) -> int:
     if not rows:
         return 0
     state = {"website": host, "subtopic": {"name": t["name"], "what": t["about"], "not_for": t["not_for"]}}
+    outlines = sitemap_source.cached_outlines(host) if sitemap_source.OUTLINES else {}
     spec = {f"p{i}": {"type": "noul", "criteria": {"true": "The page is mainly about the subtopic",
                                                    "false": "The page is about something else, or only mentions it"},
-                      "instructions": {"page": _page_obj(m["pages"][i][0], "", ""),
+                      "instructions": {"page": _page_obj(m["pages"][i][0], "", "", outlines.get(m["pages"][i][1], "")),
                                        "question": "Is `page` mainly about `subtopic`?"}}
             for i in rows}
     ans = _batched(jev, "sort", state, spec)

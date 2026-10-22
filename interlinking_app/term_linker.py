@@ -538,7 +538,8 @@ def judge_paragraph(jev, state: Dict, spans: List[Span], inv: Inventory,
             kind = page_types.label(getattr(p, "page_type", "blog"))
             crit[f"p{pid}"] = (f"[{kind}] " if kind else "") + (f"{p.title} — {p.meta[:200]}" if p.meta else p.title)
             cp = {"title": p.title, **({"summary": p.meta[:300]} if p.meta else {}),
-                  **({"page_type": kind} if kind else {})}
+                  **({"page_type": kind} if kind else {}),
+                  **({"outline": p.outline} if getattr(p, "outline", "") else {})}   # what it covers
             spec[f"t{si}_{pid}"] = {"type": "noul",
                                     "instructions": {"candidate_page": cp, "question": Q_TERM_FIT.format(term=sp.text)},
                                     "criteria": {"true": TERM_TRUE, "false": TERM_FALSE}}

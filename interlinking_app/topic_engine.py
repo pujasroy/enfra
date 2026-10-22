@@ -134,8 +134,8 @@ def load(inv, post_url: str, jev=None, build: bool = True, say=print) -> Optiona
     m = tm.load_map(host)
     if m is None and build:
         say(f"topic map: none for {host} yet, building it from the inventory (once per site)...")
-        pages = [{"url": p.url, "title": p.title, "meta": p.meta or "", "type": getattr(p, "page_type", "blog") or "blog"}
-                 for p in inv.pages.values()]
+        pages = [{"url": p.url, "title": p.title, "meta": p.meta or "", "type": getattr(p, "page_type", "blog") or "blog",
+                  "outline": getattr(p, "outline", "")} for p in inv.pages.values()]
         job = tm.MapJob("map", host, "")
         m = tm.build_from_pages(job, host, f"https://{host}", pages, [])
         say(f"topic map: {job.lines[-1] if job.lines else 'built'}")
@@ -143,7 +143,8 @@ def load(inv, post_url: str, jev=None, build: bool = True, say=print) -> Optiona
         return None
     # pages published since the map was built: place them now (no rebuild)
     known = {norm_url(row[1]) for row in m["pages"]}
-    new = [{"url": p.url, "title": p.title, "meta": p.meta or "", "type": getattr(p, "page_type", "blog") or "blog"}
+    new = [{"url": p.url, "title": p.title, "meta": p.meta or "", "type": getattr(p, "page_type", "blog") or "blog",
+            "outline": getattr(p, "outline", "")}
            for p in inv.pages.values() if norm_url(p.url) not in known and urlparse(p.url).netloc.lower() == host]
     import page_types
     lang = page_types.locale(post_url)            # the map covers one language version of the site
@@ -159,7 +160,8 @@ def load(inv, post_url: str, jev=None, build: bool = True, say=print) -> Optiona
             f"(TOPIC_PLACE_MAX={PLACE_MAX}); rebuild the map for this site")
     if not m.get("roles"):
         say(f"topic map: giving {len(m['pages']):,} pages a role in their subtopic (once per site)...")
-        m["roles"] = assign_roles(m, jev)
+        m["roles"] = assign_roles(m, jev, outlines={p.url: p.outline for p in inv.pages.values()
+                                                    if getattr(p, "outline", "")})
         tm._save(os.path.join(tm._dir(host), "map.json"), m)
     return SiteTopics(m, inv)
 

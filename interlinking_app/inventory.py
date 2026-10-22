@@ -45,6 +45,9 @@ class Page:
     modified: str = ""
     # blog / resource / product / solution / use_case / integration / ... (page_types.py)
     page_type: str = "blog"
+    # what the page covers, for Jev: "Sections: ... | Opens: ..." (sitemap_source.page_outline).
+    # Not in the fingerprint: adding outlines must not mark every page as edited.
+    outline: str = ""
 
     @property
     def fingerprint(self) -> str:
@@ -92,7 +95,8 @@ def page_from_wp(post: Dict) -> Page:
     url = post.get("link") or post.get("url", "")
     ptype = post.get("_page_type") or page_types.classify(url, post.get("_wp_type"), post.get("_sitemap"))
     return Page(id=int(post["id"]), url=url, title=title, meta=meta[:320],
-                modified=str(post.get("modified") or ""), page_type=ptype)
+                modified=str(post.get("modified") or ""), page_type=ptype,
+                outline=re.sub(r"\s+", " ", post.get("_outline") or "").strip())
 
 
 class Inventory:

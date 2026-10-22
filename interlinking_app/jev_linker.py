@@ -369,6 +369,8 @@ def _stage3(jev: JevClient, state: Dict, finalists: List[int], inv: Inventory, n
         cp = {"title": p.title, "url_path": re.sub(r"^https?://[^/]+", "", p.url)}
         if p.meta:
             cp["summary"] = p.meta
+        if getattr(p, "outline", ""):
+            cp["outline"] = p.outline          # its headings + opening: what the page really covers
         if _kind(p):
             cp["page_type"] = _kind(p)
         spec[f"rel_{pid}"] = {"type": "noul", "instructions": {"candidate_page": cp, "question": Q_REL},

@@ -191,6 +191,7 @@ class PastedSite:
     def list_inventory(self):
         return [{"id": pid, "link": p["url"], "title": {"rendered": p["title"]}, "excerpt": {"rendered": ""},
                  "status": "publish", "modified": "", "meta_description": p.get("meta", ""),
+                 "_outline": p.get("outline", ""),
                  "_page_type": p.get("page_type") or ("blog" if pid == self.post_id else None)}
                 for pid, p in self.posts.items()]
 
@@ -257,7 +258,8 @@ def save_run(job: Job):
         post = wp.posts[wp.post_id]
         seed = [{"id": pid, "title": p["title"], "url": p["url"], "status": "publish",
                  "content_raw": p.get("content", "") if pid == wp.post_id else "",
-                 "meta_description": p.get("meta", ""), "page_type": p.get("page_type") or "blog"}
+                 "meta_description": p.get("meta", ""), "outline": p.get("outline", ""),
+                 "page_type": p.get("page_type") or "blog"}
                 for pid, p in wp.posts.items()]
         case.update({"post_id": wp.post_id, "title": post["title"], "post_url": post["url"],
                      "site_url": wp.base_url, "pages": len(seed), "gold_links": len(s.get("original", []))})
@@ -389,8 +391,11 @@ def _run(job: Job):
     for u, t in typed:
         m = metas.get(u, {})
         pages.append({"url": u, "title": m.get("title") or sitemap_source.slug_title(u),
-                      "meta": m.get("meta", ""), "page_type": t})
+                      "meta": m.get("meta", ""), "outline": m.get("outline", ""), "page_type": t})
+    # the post's own outline: where it fits in the map is judged from what it covers, not just its title
+    post_outline = sitemap_source.page_outline(job.html) if sitemap_source.OUTLINES else ""
     post = {"url": page["url"], "title": page["title"], "meta": page["meta"], "content": stripped,
+            "outline": post_outline,
             "page_type": "blog"}
     wp = PastedSite(post, pages)
     job.saved["wp"] = wp

@@ -8,12 +8,18 @@ WHERE IT SITS
 
 MAIN FUNCTIONS
   sitemap_entries(sitemap)   every (url, sitemap it was listed in), following sitemap indexes
-  fetch_metas(urls, site)    title + meta description per URL, fetched once and cached in
-                             inventory/<site>_page_meta.json
+  fetch_metas(urls, site)    title, meta description and outline per URL, fetched once and
+                             cached in inventory/<site>_page_meta.json
+  page_outline(html)         what the page covers, for Jev: its headings + its opening lines
+  cached_outlines(site)      {url: outline} from that cache
   stable_id(url)             a fixed numeric id for a non-WordPress page (far above WP ids)
   inventory_rows(...)        pages ready for the inventory
 
-Only titles and meta descriptions are kept - never page content.
+Kept per page: title, meta description and a short OUTLINE (PAGE_OUTLINES=1, the default):
+"Sections: <H2s> | Opens: <first ~60 words>". The page HTML is downloaded anyway for the title,
+so the outline costs no extra request. Jev reads it where it judges one page at a time (does
+this phrase / paragraph / article fit `page`?) - titles and metas are often vague ("IOP") or
+written for clicks. Pages cached before outlines existed are re-read once.
 """
 from __future__ import annotations
 
@@ -29,6 +35,15 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 INVENTORY_DIR = os.environ.get("INVENTORY_DIR", data_dir.path("inventory"))
 UA = "Mozilla/5.0 (compatible; EnfraInterlinker/1.0; +https://enfra.ai)"
 ID_BASE = 10 ** 12          # WordPress ids are far below this
+OUTLINES = os.environ.get("PAGE_OUTLINES", "1") == "1"
+OUTLINE_HEADINGS = 10       # at most this many section headings
+OUTLINE_LEAD_WORDS = 60     # words of the page's opening
+OUTLINE_MAX = 700           # characters, all in
+_SKIP_HEADING = re.compile(r"(?i)^(table of contents|contents|in this (article|post|guide)|related|share|"
+                           r"leave a (reply|comment)|comments?|about the author|subscribe|newsletter|"
+                           r"recent posts|categories|tags|you (may|might) also like|sources|references)\b")
+_SKIP_LEAD = re.compile(r"(?i)^(clinically |medically |fact[- ]checked|reviewed by|written by|by |updated|"
+                        r"last updated|published|posted|reading time|\d+ min read|table of contents|home\b)")
 
 
 def fetch(url: str, timeout: int = 20) -> str:
@@ -86,13 +101,61 @@ def stable_id(url: str) -> int:
 
 def page_meta(html: str) -> Tuple[str, str]:
     """(title, meta description) from a page's <head>."""
+    t, m, _ = page_info(html, outline=False)
+    return t, m
+
+
+def page_info(html: str, outline: bool = True) -> Tuple[str, str, str]:
+    """(title, meta description, outline) - one parse of the page."""
     from bs4 import BeautifulSoup
     s = BeautifulSoup(html, "html.parser")
     t = (s.find("meta", property="og:title") or {}).get("content") or (s.title.get_text(strip=True) if s.title else "")
     t = re.split(r"\s+[|–—-]\s+[^|–—-]+$", t.strip())[0] if t else ""
     m = ((s.find("meta", attrs={"name": "description"}) or {}).get("content")
          or (s.find("meta", property="og:description") or {}).get("content") or "")
-    return t.strip(), m.strip()
+    return t.strip(), m.strip(), (_outline(s, t.strip()) if outline else "")
+
+
+def page_outline(html: str) -> str:
+    return page_info(html)[2]
+
+
+def _outline(soup, title: str = "") -> str:
+    """'Sections: A · B · C | Opens: first words of the article' (empty when nothing readable)."""
+    import site_pages
+    try:
+        body = site_pages.article_body(soup)
+    except Exception:
+        body = None
+    if body is None:
+        return ""
+    clean = lambda x: re.sub(r"\s+", " ", x.get_text(" ", strip=True)).strip()
+    heads = [clean(h) for h in body.find_all("h2")]
+    if len(heads) < 3:
+        heads = [clean(h) for h in body.find_all(["h2", "h3"])]
+    tl = title.lower()
+    seen, keep = set(), []
+    for h in heads:
+        k = h.lower().rstrip(":?.")
+        if 3 <= len(h) <= 90 and k not in seen and k != tl and not _SKIP_HEADING.match(h):
+            seen.add(k)
+            keep.append(h)
+    lead: List[str] = []
+    for p in body.find_all("p"):
+        txt = clean(p)
+        if len(txt.split()) < 8 or _SKIP_LEAD.match(txt):
+            continue
+        lead.extend(txt.split())
+        if len(lead) >= OUTLINE_LEAD_WORDS:
+            break
+    parts = []
+    if keep:
+        parts.append("Sections: " + " · ".join(keep[:OUTLINE_HEADINGS]))
+    if lead:
+        words = lead[:OUTLINE_LEAD_WORDS]
+        parts.append("Opens: " + " ".join(words) + ("…" if len(lead) > len(words) else ""))
+    out = " | ".join(parts)
+    return out if len(out) <= OUTLINE_MAX else out[:OUTLINE_MAX - 1].rsplit(" ", 1)[0] + "…"
 
 
 def _cache_path(site_key: str) -> str:
@@ -107,12 +170,14 @@ def fetch_metas(urls: Iterable[str], site_key: str, workers: int = 6, delay: flo
     fetcher = fetcher or fetch
     path = _cache_path(site_key)
     cache: Dict[str, Dict[str, str]] = json.load(open(path, encoding="utf-8")) if os.path.exists(path) else {}
-    todo = [u for u in dict.fromkeys(urls) if u not in cache or "error" in cache[u]]
+    # pages read before outlines existed are read once more
+    todo = [u for u in dict.fromkeys(urls) if u not in cache or "error" in cache[u]
+            or (OUTLINES and "outline" not in cache[u])]
 
     def get(u):
         try:
-            t, m = page_meta(fetcher(u))
-            return u, {"title": t, "meta": m}
+            t, m, o = page_info(fetcher(u), outline=OUTLINES)
+            return u, ({"title": t, "meta": m, "outline": o} if OUTLINES else {"title": t, "meta": m})
         except Exception as exc:
             return u, {"error": str(exc)[:120]}
         finally:
@@ -129,6 +194,19 @@ def fetch_metas(urls: Iterable[str], site_key: str, workers: int = 6, delay: flo
             json.dump(cache, fh)
         os.replace(path + ".tmp", path)
     return cache
+
+
+def cached_outlines(site_key: str) -> Dict[str, str]:
+    """{url: outline} from fetch_metas' cache (empty if the site was never read)."""
+    path = _cache_path(site_key)
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return {}
+    return {u: v.get("outline", "") for u, v in data.items() if isinstance(v, dict) and v.get("outline")}
 
 
 def slug_title(url: str) -> str:
@@ -156,6 +234,7 @@ def inventory_rows(sitemaps: Iterable[str], site_key: str, skip_urls: Iterable[s
         m = metas.get(url, {})
         title = m.get("title") or slug_title(url)
         rows.append({"id": stable_id(url), "link": url, "title": {"rendered": title},
-                     "meta_description": m.get("meta", ""), "status": "publish", "modified": "",
+                     "meta_description": m.get("meta", ""), "_outline": m.get("outline", ""),
+                     "status": "publish", "modified": "",
                      "_sitemap": src, "_source": "sitemap"})
     return rows
