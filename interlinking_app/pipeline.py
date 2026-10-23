@@ -65,7 +65,7 @@ MAX_ANCHOR_WORDS = int(os.environ.get("MAX_ANCHOR_WORDS", "5"))
 # the editor's text ("pages losing traction" -> "decaying content pages").
 MAX_REWORD_WORDS = int(os.environ.get("MAX_REWORD_WORDS", "6"))
 from validator import validate_all
-from patcher import apply_all
+from patcher import apply_all, insert_related_line
 from models import ValidatedEdit, LinkProposal, Operation, Candidate
 from wp_client import WordPressClient
 
@@ -170,6 +170,15 @@ def _protected_links(html: str, site_domain: str):
 
 # operations that add a brand-new <a> (as opposed to editing an existing one)
 _ADDS_A_LINK = {Operation.INJECTION, Operation.GENERATED_INJECTION}
+# cluster pages a MiniMax round didn't link get up to two quick retry rounds (feedback, then the
+# runner-up paragraph); CLUSTER_RETRY=0 turns them off
+CLUSTER_RETRY = __import__("os").environ.get("CLUSTER_RETRY", "1") == "1"
+# the safety net: a cluster page Jev rates at least this related to the post, that still has no
+# link after every round, gets a "Related: <link>" line after its paragraph (always reviewed).
+# At most RELATED_MAX per post; CLUSTER_RELATED_LINE=0 turns it off.
+RELATED_LINE = __import__("os").environ.get("CLUSTER_RELATED_LINE", "1") == "1"
+RELATED_MIN = float(__import__("os").environ.get("CLUSTER_RELATED_MIN", "0.80"))
+RELATED_MAX = int(__import__("os").environ.get("CLUSTER_RELATED_MAX", "3"))
 # operations that change a link already in the post (never allowed when the editor's links are kept)
 _EDITS_EXISTING = {Operation.URL_REPLACE, Operation.STRING_REPLACE, Operation.URL_STRING_REPLACE,
                    Operation.GENERATED_REPLACE, Operation.REMOVE_LINK}
@@ -365,51 +374,62 @@ def refresh_internal_links(
         nodes_needing_llm.append((node, [_to_candidate(p) for p in pages]))
 
     run_notes: List[str] = []
-    llm_proposals: List[LinkProposal] = []
-    if nodes_needing_llm:
-        extra = {"must_link": must_link} if must_link else {}
-        if reserved:
-            extra["reserved"] = reserved
-        if reword_first:
-            extra["reword_first"] = reword_first
+    llm_proposals: List[LinkProposal] = []      # every MiniMax proposal that passed, over all rounds
+    from jev_linker import JevClient as _JevClient
+    text_of = {n.node_id: n.text for n in parsed.nodes}
+    node_of = {n.node_id: n for n in parsed.nodes}
+
+    def run_minimax(items, must, reword, words, feedback, quick, extra_reserved):
+        """One MiniMax round: the call, then every check (MiniMax only adds links, punctuation, the
+        anchor rules, Jev's rewording check). Returns (proposals that passed, paragraphs with no answer)."""
+        kw = {"must_link": must} if must else {}
+        res_words = {nid: list(reserved.get(nid, [])) + list(extra_reserved.get(nid, []))
+                     for nid in set(reserved) | set(extra_reserved)}
+        if res_words:
+            kw["reserved"] = res_words
+        if reword:
+            kw["reword_first"] = reword
         if keep_links:
-            extra["keep_links"] = True
+            kw["keep_links"] = True
+        if words:
+            kw["words"] = words
+        if feedback:
+            kw["feedback"] = feedback
+        if quick:
+            kw["quick"] = True
+        failed: List[str] = []
         try:
-            llm_proposals = propose_edits_for_nodes_batch(nodes_needing_llm, all_nodes_in_order=parsed.nodes, **extra)
-            missed = getattr(llm_proposals, "failed", None) or []
-            if missed:
-                run_notes.append(f"MiniMax didn't answer for {len(missed)} paragraph(s) ({', '.join(missed[:6])}) - "
-                                 "their links were skipped; every other paragraph is unaffected.")
+            got = propose_edits_for_nodes_batch(items, all_nodes_in_order=parsed.nodes, **kw)
+            failed = list(getattr(got, "failed", None) or [])
         except Exception as exc:       # MiniMax down / odd answer: keep everything that doesn't need it
-            run_notes.append(f"MiniMax failed ({type(exc).__name__}: {str(exc)[:200]}) - the {len(nodes_needing_llm)} "
-                             "link(s) it would have written were skipped; phrase links are unaffected.")
-        llm_proposals = list(llm_proposals)
+            run_notes.append(f"MiniMax failed ({type(exc).__name__}: {str(exc)[:200]}) - the {len(items)} "
+                             "paragraph(s) it was asked about got no MiniMax links; phrase links are unaffected.")
+            return [], [n.node_id for n, _ in items]
+        got = list(got)
         # MiniMax only adds links (the slim prompt): anything else it sends back is refused here
         if not mm_proposer.FULL_PROMPT:
-            adds = [p for p in llm_proposals if p.operation in _ADDS_A_LINK]
-            pre_rejected += [(p, f"MiniMax may only add a link ({p.operation.value} refused).")
-                             for p in llm_proposals if p.operation not in _ADDS_A_LINK]
-            llm_proposals = adds
-        # MiniMax anchors with a comma: Jev decides whether the phrase is one name in that paragraph
+            pre_rejected.extend((p, f"MiniMax may only add a link ({p.operation.value} refused).")
+                                for p in got if p.operation not in _ADDS_A_LINK)
+            got = [p for p in got if p.operation in _ADDS_A_LINK]
+        # anchors with a comma: Jev decides whether the phrase is one name in that paragraph
         punct_ok = set()
-        commas = [p for p in llm_proposals if term_linker.needs_punct_check(p.generated_text or p.new_anchor_text or "")
+        commas = [p for p in got if term_linker.needs_punct_check(p.generated_text or p.new_anchor_text or "")
                   and term_linker.anchor_ok(p.generated_text or p.new_anchor_text or "", 1.0, punct_ok=True)
                   and inv.get(p.target_post_id) is not None]
         if commas:
             try:
-                from jev_linker import JevClient
-                text_of = {n.node_id: n.text for n in parsed.nodes}
-                scores = term_linker.judge_punctuation(JevClient(stats=jev_stats), [
+                scores = term_linker.judge_punctuation(_JevClient(stats=jev_stats), [
                     (text_of.get(p.node_id, ""), p.generated_text or p.new_anchor_text, inv.get(p.target_post_id))
                     for p in commas])
                 punct_ok = {id(p) for p, sc in zip(commas, scores) if sc >= term_linker.PUNCT_KEEP}
             except Exception:             # no answer: the plain rule applies (no comma anchors)
                 punct_ok = set()
-        for p in llm_proposals:
-            words = len((p.generated_text or p.new_anchor_text or "").split())
+        passed = []
+        for p in got:
+            words_n = len((p.generated_text or p.new_anchor_text or "").split())
             replaced = len((p.existing_plain_text or "").split()) if p.generated_text else 0
-            if words > MAX_ANCHOR_WORDS:
-                pre_rejected.append((p, f"Anchor has {words} words (max {MAX_ANCHOR_WORDS}) - "
+            if words_n > MAX_ANCHOR_WORDS:
+                pre_rejected.append((p, f"Anchor has {words_n} words (max {MAX_ANCHOR_WORDS}) - "
                                         "editors link short terms, not clauses."))
             elif not term_linker.anchor_ok(p.generated_text or p.new_anchor_text or "", 1.0, id(p) in punct_ok):
                 pre_rejected.append((p, f"Anchor {(p.generated_text or p.new_anchor_text)!r} breaks the anchor rules "
@@ -418,28 +438,95 @@ def refresh_internal_links(
                 pre_rejected.append((p, f"Rewording would replace {replaced} words (max {MAX_REWORD_WORDS}) - "
                                         "only a short phrase may be reworded, never a sentence."))
             else:
-                proposals.append(p)
+                passed.append(p)
+        # every rewording that passed the rules: Jev checks the new words name the page and the
+        # sentence still reads right
+        rew = [p for p in passed if p.operation == Operation.GENERATED_INJECTION
+               and inv.get(p.target_post_id) is not None and p.existing_plain_text and p.generated_text]
+        if rew and term_linker.REWORD_CHECK:
+            try:
+                scores = term_linker.judge_rewordings(_JevClient(stats=jev_stats), [
+                    (text_of.get(p.node_id, ""), p.existing_plain_text, p.generated_text, inv.get(p.target_post_id))
+                    for p in rew])
+                bad = {id(p): sc for p, sc in zip(rew, scores) if sc < term_linker.REWORD_KEEP}
+                pre_rejected.extend((p, f'Jev: rewording "{p.existing_plain_text}" -> "{p.generated_text}" doesn\'t '
+                                        f"clearly name the page or reads wrong (score {bad[id(p)]:.2f}, needs "
+                                        f"{term_linker.REWORD_KEEP:.2f}).") for p in rew if id(p) in bad)
+                passed = [p for p in passed if id(p) not in bad]
+                checked, kept = getattr(jev_stats, "rewordings", (0, 0))
+                jev_stats.rewordings = (checked + len(rew), kept + len(rew) - len(bad))
+            except Exception as exc:      # no answer: rewordings stay (each is marked for review anyway)
+                run_notes.append(f"Rewording check skipped ({type(exc).__name__}) - rewordings kept for review.")
+        return passed, failed
 
-    # every MiniMax rewording that passed the rules above: Jev checks the new words name the page
-    # and the sentence still reads right
-    from_mm = {id(p) for p in llm_proposals}
-    rew = [p for p in proposals if id(p) in from_mm and p.operation == Operation.GENERATED_INJECTION
-           and inv.get(p.target_post_id) is not None and p.existing_plain_text and p.generated_text]
-    if rew and term_linker.REWORD_CHECK:
-        try:
-            from jev_linker import JevClient
-            text_of = {n.node_id: n.text for n in parsed.nodes}
-            scores = term_linker.judge_rewordings(JevClient(stats=jev_stats), [
-                (text_of.get(p.node_id, ""), p.existing_plain_text, p.generated_text, inv.get(p.target_post_id))
-                for p in rew])
-            bad = {id(p): sc for p, sc in zip(rew, scores) if sc < term_linker.REWORD_KEEP}
-            pre_rejected += [(p, f'Jev: rewording "{p.existing_plain_text}" -> "{p.generated_text}" doesn\'t clearly '
-                                 f"name the page or reads wrong (score {bad[id(p)]:.2f}, needs "
-                                 f"{term_linker.REWORD_KEEP:.2f}).") for p in rew if id(p) in bad]
-            proposals = [p for p in proposals if id(p) not in bad]
-            jev_stats.rewordings = (len(rew), len(rew) - len(bad))
-        except Exception as exc:      # no answer: rewordings stay (each is marked for review anyway)
-            run_notes.append(f"Rewording check skipped ({type(exc).__name__}) - rewordings kept for review.")
+    # cluster pages and where they were placed: they get retry rounds until linked
+    cluster_want: Dict[int, Tuple[str, object, float]] = {}
+    words: Dict[str, Dict[int, str]] = {}
+    for nid, d in decisions.items():
+        for p in getattr(d, "cluster_pages", None) or []:
+            cluster_want[p.id] = (nid, p, getattr(d, "cluster_fit", {}).get(p.id, 0.0))
+        if getattr(d, "cluster_phrases", None):
+            words[nid] = dict(d.cluster_phrases)
+
+    failed_all: List[str] = []
+    if nodes_needing_llm:
+        passed, failed = run_minimax(nodes_needing_llm, must_link, reword_first, words, {}, False, {})
+        llm_proposals += passed
+        failed_all += failed
+
+        def linked_pages():
+            return {p.target_post_id for p in llm_proposals}
+
+        def anchors_in(nid):
+            return [p.existing_plain_text or p.new_anchor_text for p in llm_proposals if p.node_id == nid]
+
+        def why_failed(nid, pid):
+            for p, why in reversed(pre_rejected):
+                if p.target_post_id == pid:
+                    words_ = p.generated_text or p.new_anchor_text
+                    return f'your anchor "{words_}" was refused - {why}'
+            if nid in failed:
+                return "no answer came back in time."
+            return "you left this page out, but a link to it was asked for here."
+
+        # round 2: the same paragraph and words, told why the first try didn't work (quick)
+        miss = [pid for pid in cluster_want if pid not in linked_pages()]
+        if miss and CLUSTER_RETRY:
+            by_node: Dict[str, list] = {}
+            fb: Dict[str, Dict[int, str]] = {}
+            for pid in miss:
+                nid, page, _ = cluster_want[pid]
+                by_node.setdefault(nid, []).append(page)
+                fb.setdefault(nid, {})[pid] = why_failed(nid, pid)
+            items = [(node_of[nid], [_to_candidate(p) for p in pages]) for nid, pages in by_node.items()]
+            passed, failed = run_minimax(items, set(by_node), set(by_node), words, fb, True,
+                                         {nid: anchors_in(nid) for nid in by_node})
+            llm_proposals += passed
+            failed_all += failed
+        # round 3: the runner-up paragraph Jev picked, with its own words (quick)
+        backups = getattr(jev_stats, "cluster_backups", None) or {}
+        miss = [pid for pid in cluster_want if pid not in linked_pages() and pid in backups]
+        if miss and CLUSTER_RETRY:
+            by_node, w3 = {}, {}
+            for pid in miss:
+                nid2, phrase2 = backups[pid]
+                if nid2 not in node_of:
+                    continue
+                by_node.setdefault(nid2, []).append(cluster_want[pid][1])
+                if phrase2:
+                    w3.setdefault(nid2, {})[pid] = phrase2
+            items = [(node_of[nid], [_to_candidate(p) for p in pages]) for nid, pages in by_node.items()]
+            if items:
+                res_extra = {nid: anchors_in(nid) + [t.anchor for t in getattr(decisions.get(nid), "term_links", [])]
+                             for nid in by_node}
+                passed, failed = run_minimax(items, set(by_node), set(by_node), w3, {}, True, res_extra)
+                llm_proposals += passed
+                failed_all += failed
+        jev_stats.minimax_failed = sorted(set(failed_all) - {p.node_id for p in llm_proposals})
+        if jev_stats.minimax_failed:
+            run_notes.append(f"MiniMax didn't answer for {len(jev_stats.minimax_failed)} paragraph(s) "
+                             f"({', '.join(jev_stats.minimax_failed[:6])}) - their links were skipped.")
+        proposals.extend(llm_proposals)
 
     # STEP 3.8: editor links Jev found a clearly better page for (jev_linker.review_editor_links):
     # same words, new destination. The ONLY change ever made to an editor's link.
@@ -514,6 +601,11 @@ def refresh_internal_links(
 
     accepted, rejected = validate_all(proposals, parsed, wp, current_post_id=post_id)
     rejected = pre_rejected + rejected
+    # every link that didn't make it, and why - in the run log
+    for p, why in rejected:
+        page = inv.get(p.target_post_id) if p.target_post_id is not None else None
+        print(f"  [checks] {p.node_id} {p.operation.value} {(p.generated_text or p.new_anchor_text or '')!r} -> "
+              f"{getattr(page, 'title', p.target_post_id)!r}: {why[:220]}")
 
     # A Jev pick flagged for review (low confidence / borderline relevance /
     # pick and relevance disagree) makes every edit on that node need a
@@ -529,15 +621,39 @@ def refresh_internal_links(
         if e.operation == Operation.URL_REPLACE and e.reason.startswith("Editor link repointed"):
             e.requires_review = True
 
+    # STEP 4.5: the safety net - very close cluster pages no round could link get a "Related:" line
+    related_edits: List[ValidatedEdit] = []
+    if RELATED_LINE and cluster_want:
+        hrefs = {(e.new_href or "").rstrip("/") for e in accepted}
+        left = sorted(((pid, nid, page, fit) for pid, (nid, page, fit) in cluster_want.items()
+                       if fit >= RELATED_MIN and (wp.resolve_permalink(pid) or "").rstrip("/") not in hrefs),
+                      key=lambda x: -x[3])[:RELATED_MAX]
+        by_node: Dict[str, list] = {}
+        for pid, nid, page, fit in left:
+            by_node.setdefault(nid, []).append((wp.resolve_permalink(pid), page.title, fit))
+        for nid, links in by_node.items():
+            try:
+                insert_related_line(parsed, nid, [(h, t) for h, t, _ in links])
+            except KeyError:
+                continue
+            for href, title, fit in links:
+                related_edits.append(ValidatedEdit(
+                    node_id=nid, operation=Operation.RELATED_LINE, new_anchor_text=title, new_href=href,
+                    requires_review=True,
+                    reason=(f"Related line: Jev rates this cluster page {fit:.0%} related, but no words in the post "
+                            "could carry the link - added after the paragraph it fits best")))
+
     # STEP 5: patch only what was accepted
-    new_html = apply_all(parsed, accepted) if accepted else original_html
+    new_html = apply_all(parsed, accepted) if (accepted or related_edits) else original_html
+    accepted = accepted + related_edits
 
     # STEP 6: safety checks before any write. REMOVE_LINK edits are the
     # only ones allowed to shrink the link count, so we count them and
     # tell the safety check to permit exactly that much of a drop.
     expected_removals = sum(1 for e in accepted if e.operation == Operation.REMOVE_LINK)
     added_links = Counter((e.new_href.strip(), " ".join((e.new_anchor_text or "").split()))
-                           for e in accepted if e.new_href and e.operation in _ADDS_A_LINK
+                           for e in accepted if e.new_href and (e.operation in _ADDS_A_LINK
+                                                                or e.operation == Operation.RELATED_LINE)
                            and _is_protected_href(e.new_href, site_domain))
     safety_ok, safety_notes = _run_safety_checks(original_html, new_html, expected_removals, site_domain,
                                                  added_links=added_links, keep_all_links=keep_links,

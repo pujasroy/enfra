@@ -342,7 +342,23 @@ def map_view(m: Dict, before: Optional[Dict] = None, post_url: str = "", stats=N
     return out
 
 
-def cluster_view(stats, edits: List[Dict]) -> Dict:
+def _why_not_linked(res, stats, r: Dict, st: str) -> str:
+    """The real reason a cluster page that got a place has no link: the check that refused it,
+    MiniMax not answering for that paragraph, or MiniMax leaving the page out."""
+    pid = sitemap_source.stable_id(r["url"])
+    node = next((t.get("node") for t in stats.cluster_targets if mtc.norm(t["url"]) == mtc.norm(r["url"])), "")
+    for p, why in (res.rejected if res is not None else []):
+        if p.target_post_id == pid:
+            words = p.generated_text or p.new_anchor_text or ""
+            return f'"{words}" was refused: {why}'
+    if st == "minimax":
+        if node and node in (getattr(stats, "minimax_failed", None) or []):
+            return "MiniMax gave no answer for that paragraph (it timed out or answered garbled) - try again"
+        return "MiniMax found no words in the chosen paragraph it could link or reword for this page"
+    return "the phrase link was replaced by a stronger one in the same spot"
+
+
+def cluster_view(stats, edits: List[Dict], res=None) -> Dict:
     """Every page of the post's cluster: linked how, or why not."""
     if stats is None:
         return {"note": "", "pages": []}
@@ -364,7 +380,7 @@ def cluster_view(stats, edits: List[Dict]) -> Dict:
             state, detail = "linked", ("the editor's link - kept as published" if KEEP_EDITOR_LINKS
                                        else "linked by the phrase match")
         elif st in ("term", "minimax"):
-            state, detail = "missed", "a link was proposed but didn't pass the checks"
+            state, detail = "missed", _why_not_linked(res, stats, r, st)
         elif st == "no place found":
             state, detail = "missed", "no paragraph talks about what the page covers"
         else:
@@ -476,7 +492,9 @@ def _run(job: Job):
                                        for t in d.term_links)
         if mtc.norm(e.new_href or "") in cluster_status:
             route = "cluster"
-            how = ("MiniMax reworded a few words into the link" if op == "GENERATED_INJECTION" else
+            how = ("added as a \"Related:\" line after the paragraph - no words in the post could carry this link"
+                   if op == "RELATED_LINE" else
+                   "MiniMax reworded a few words into the link" if op == "GENERATED_INJECTION" else
                    "exact phrase already in the post" if phrase else "MiniMax linked words already in the post")
         else:
             route = "paragraph"
@@ -497,7 +515,7 @@ def _run(job: Job):
     after = _highlight(after, added - in_cluster, _ADDED_STYLE, "Paragraph match (keyword or intent)")
     after = _highlight(after, editor_keys, EDITOR_STYLE, EDITOR_TITLE)
     after = _highlight(after, repointed, REPOINT_STYLE, REPOINT_TITLE)
-    job.result["cluster"] = cluster_view(stats, edits)
+    job.result["cluster"] = cluster_view(stats, edits, res)
     orig_pages = {mtc.norm(g["resolved_url"]) for g in original}
     our_pages = {mtc.norm(e["url"]) for e in edits if e["url"]}
     job.result.update({

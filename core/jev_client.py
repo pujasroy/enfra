@@ -96,6 +96,8 @@ class JevStats:
     anchor_spans: tuple = (0, 0)        # anchors Jev checked for how many words they cover, and how many changed
     editor_links: tuple = (0, 0)        # editor links Jev reviewed, and how many it repointed to a better page
     editor_swaps: list = field(default_factory=list)
+    minimax_failed: list = field(default_factory=list)
+    cluster_backups: dict = field(default_factory=dict)   # page id -> (runner-up paragraph, its words)  # paragraphs MiniMax gave no answer for
     rewordings: tuple = (0, 0)          # MiniMax rewordings Jev checked, and how many it kept   # [{node_id, anchor, href, old, new, old_fit, new_fit}]
     comma_anchors: tuple = (0, 0)       # anchors with a comma Jev checked, and how many it accepted as one name
     cue_fallback: int = 0               # pointer-phrase paragraphs ("check out our guide on...") sent to MiniMax
