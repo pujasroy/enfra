@@ -26,6 +26,7 @@ import argparse
 import json
 import os
 import re
+import threading
 import time
 from collections import defaultdict
 from typing import Dict, Iterable, List, Optional, Tuple
@@ -74,9 +75,10 @@ def extract(posts: Iterable[Tuple[int, str, str]], known_urls: Iterable[str]) ->
 def save(site_key: str, links: List[Tuple[int, str, str]]) -> str:
     os.makedirs(INVENTORY_DIR, exist_ok=True)
     p = path_for(site_key)
-    with open(p + ".tmp", "w", encoding="utf-8") as fh:
+    tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.tmp"     # two runs may save at once
+    with open(tmp, "w", encoding="utf-8") as fh:
         json.dump({"built_at": time.time(), "links": links}, fh)
-    os.replace(p + ".tmp", p)
+    os.replace(tmp, p)
     return p
 
 

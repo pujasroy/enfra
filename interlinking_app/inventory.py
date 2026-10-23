@@ -28,6 +28,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
@@ -138,7 +139,7 @@ class Inventory:
             "page_version": {str(k): v for k, v in self.page_version.items()},
             "removed_log": {str(k): v for k, v in self.removed_log.items()},
         }
-        tmp = self.path + ".tmp"
+        tmp = f"{self.path}.{os.getpid()}.{threading.get_ident()}.tmp"   # two runs may save at once
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(data, fh)
         os.replace(tmp, self.path)

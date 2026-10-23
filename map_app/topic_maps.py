@@ -118,6 +118,17 @@ def page_id(url: str) -> str:
     return hashlib.sha1(mtc.norm(url).lower().encode()).hexdigest()[:12]
 
 
+_HOST_LOCKS: Dict[str, threading.RLock] = {}
+_HOST_LOCKS_GUARD = threading.Lock()
+
+
+def host_lock(host: str) -> "threading.RLock":
+    """One lock per site: two refreshes of the same site build its map once, and add their new pages
+    to it one after the other (each reloads the map first), so neither overwrites the other."""
+    with _HOST_LOCKS_GUARD:
+        return _HOST_LOCKS.setdefault((host or "").lower(), threading.RLock())
+
+
 def _page_obj(title, meta, ptype, outline: str = "") -> dict:
     """A page as Jev sees it. `outline` (its headings + opening, sitemap_source.page_outline) only
     where Jev judges one page at a time - never in a long list of pages."""

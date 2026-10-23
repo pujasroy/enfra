@@ -131,6 +131,11 @@ def load(inv, post_url: str, jev=None, build: bool = True, say=print) -> Optiona
     """The site's map (built once if missing, roles added once if missing)."""
     import topic_maps as tm
     host = map_host(inv, post_url)
+    with tm.host_lock(host):              # another refresh of this site may be updating the map
+        return _load(tm, inv, host, post_url, jev, build, say)
+
+
+def _load(tm, inv, host: str, post_url: str, jev, build: bool, say) -> Optional["SiteTopics"]:
     m = tm.load_map(host)
     if m is None and build:
         say(f"topic map: none for {host} yet, building it from the inventory (once per site)...")

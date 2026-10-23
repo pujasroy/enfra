@@ -28,6 +28,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
@@ -35,6 +36,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 INVENTORY_DIR = os.environ.get("INVENTORY_DIR", data_dir.path("inventory"))
 UA = "Mozilla/5.0 (compatible; EnfraInterlinker/1.0; +https://enfra.ai)"
 ID_BASE = 10 ** 12          # WordPress ids are far below this
+_SAVE_LOCK = threading.Lock()
 OUTLINES = os.environ.get("PAGE_OUTLINES", "1") == "1"
 OUTLINE_HEADINGS = 10       # at most this many section headings
 OUTLINE_LEAD_WORDS = 60     # words of the page's opening
@@ -190,9 +192,17 @@ def fetch_metas(urls: Iterable[str], site_key: str, workers: int = 6, delay: flo
                 if progress and (i % 10 == 0 or i == len(todo)):
                     progress(i, len(todo))
         os.makedirs(INVENTORY_DIR, exist_ok=True)
-        with open(path + ".tmp", "w", encoding="utf-8") as fh:
-            json.dump(cache, fh)
-        os.replace(path + ".tmp", path)
+        with _SAVE_LOCK:                 # two refreshes of one site may save at once: keep both
+            if os.path.exists(path):
+                try:
+                    with open(path, encoding="utf-8") as fh:
+                        cache = {**json.load(fh), **cache}
+                except (OSError, ValueError):
+                    pass
+            tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(cache, fh)
+            os.replace(tmp, path)
     return cache
 
 

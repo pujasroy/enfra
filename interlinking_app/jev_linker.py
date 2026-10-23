@@ -919,7 +919,7 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
         stats.nodes_none += sum(1 for n in linkable if n.node_id not in decisions)
         stats.nodes_considered = len(linkable) + len([n for n in force if n not in {x.node_id for x in linkable}])
     finally:
-        _save_json(STAGE1_CACHE_PATH, cache)
+        _save_json(STAGE1_CACHE_PATH, cache, merge=True)   # keep what another run saved meanwhile
         jev.flush()
         stats.seconds = time.perf_counter() - t0
     return decisions, stats

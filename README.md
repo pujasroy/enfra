@@ -365,6 +365,7 @@ main functions.
 | `CLUSTER_LINKS` | 1 | hub-and-spoke links (with `TOPIC_PIPELINE=1`) |
 | `CLUSTER_BROAD_MIN` | 0.60 | fit a same-broad-topic page (another subtopic) needs; every page of the post's own subtopic is aimed for regardless |
 | `CLUSTER_WORDS_PER_LINK` | 50 | cap for huge clusters only: 1 cluster link per this many words of the post (min 3); cluster links don't count toward `LINK_CEILING` |
+| `MAX_RUNS` | 2 | refreshes running at once on the server; more wait their turn and see their place in the queue (each run's log shows only its own lines) |
 | `KEEP_EDITOR_LINKS` | 1 | web app: the editor's internal links stay (before and after), never repaired or linked twice; 0 = the old test mode (removed first) |
 | `EDITOR_REVIEW` | 1 | Jev re-checks every editor link; it moves to another page only when that page fits the editor's words clearly better |
 | `EDITOR_SWAP_MIN` / `EDITOR_SWAP_MARGIN` | 0.75 / 0.20 | how sure, and how much better than the editor's page, the new page must be (Jev's Choice must pick it too); always marked for review |

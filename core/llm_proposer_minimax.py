@@ -42,6 +42,7 @@ import json
 import os
 import random
 import re
+import threading
 import time
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -422,22 +423,32 @@ def _cache_key(node: LinkableNode, candidates: List[Candidate], must: bool = Fal
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+_CACHE_LOCK = threading.Lock()          # two refreshes may read / write the cache at once
+
+
 def _cache_get(key: str) -> Optional[List[LinkProposal]]:
     global _cache
-    if _cache is None:
-        _cache = {}
-        if os.path.exists(CACHE_PATH):
-            with open(CACHE_PATH, encoding="utf-8") as fh:
-                _cache = json.load(fh)
-    entry = _cache.get(key)
+    with _CACHE_LOCK:
+        if _cache is None:
+            _cache = {}
+            if os.path.exists(CACHE_PATH):
+                try:
+                    with open(CACHE_PATH, encoding="utf-8") as fh:
+                        _cache = json.load(fh)
+                except (OSError, ValueError):
+                    _cache = {}
+        entry = _cache.get(key)
     return None if entry is None else [LinkProposal.model_validate(item) for item in entry]
 
 
 def _cache_put(key: str, proposals: List[LinkProposal]) -> None:
     _cache_get(key)                      # make sure the cache is loaded
-    _cache[key] = [p.model_dump() for p in proposals]
-    with open(CACHE_PATH, "w", encoding="utf-8") as fh:
-        json.dump(_cache, fh, indent=2)
+    with _CACHE_LOCK:
+        _cache[key] = [p.model_dump() for p in proposals]
+        tmp = f"{CACHE_PATH}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(_cache, fh, indent=2)
+        os.replace(tmp, CACHE_PATH)
 
 
 # ==========================================================================

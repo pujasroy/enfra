@@ -38,6 +38,8 @@ import os
 import re
 import sys
 import threading
+import contextvars
+import concurrent.futures as _futures
 import time
 import traceback
 import uuid
@@ -91,32 +93,68 @@ app = FastAPI(title="Enfra internal-link refresh")
 
 
 # --------------------------------------------------------------------------
-# Progress: everything the engine prints while a job runs goes to that job.
-# One job runs at a time (others wait), so a single "current job" is enough.
+# Progress: everything the engine prints while a job runs goes to THAT job's log - even from the
+# worker threads it starts (Jev / MiniMax requests in parallel). The job travels in a context
+# variable, and every thread pool copies the context into its threads (below), so two runs going
+# at once each see only their own lines.
 # --------------------------------------------------------------------------
+CURRENT_JOB: contextvars.ContextVar = contextvars.ContextVar("current_job", default=None)
+
+_orig_submit = _futures.ThreadPoolExecutor.submit
+
+
+def _submit_with_context(self, fn, *args, **kwargs):
+    return _orig_submit(self, contextvars.copy_context().run, fn, *args, **kwargs)
+
+
+_futures.ThreadPoolExecutor.submit = _submit_with_context     # .map() goes through submit too
+
+
 class _Tee(io.TextIOBase):
     def __init__(self, real):
         self.real = real
-        self.job: Optional["Job"] = None
-        self._buf = ""
+        self._bufs: Dict[tuple, str] = {}       # per (run, thread): print() writes text and "\n" separately
+        self._lock = threading.Lock()
 
     def write(self, s):
         self.real.write(s)
-        if self.job is not None:
-            self._buf += s
-            while "\n" in self._buf:
-                line, self._buf = self._buf.split("\n", 1)
+        job = CURRENT_JOB.get()
+        if job is not None:
+            key = (job.id, threading.get_ident())
+            with self._lock:
+                buf = self._bufs.get(key, "") + s
+                lines = buf.split("\n")
+                self._bufs[key] = lines.pop()
+            for line in lines:
                 if line.strip():
-                    self.job.log(line.strip())
+                    job.log(line.strip())
         return len(s)
 
     def flush(self):
         self.real.flush()
 
+    def done(self, job):
+        with self._lock:
+            for key in [k for k in self._bufs if k[0] == job.id]:
+                self._bufs.pop(key, None)
+
 
 TEE = _Tee(sys.stdout)
 sys.stdout = TEE
-RUN_LOCK = threading.Lock()
+
+# How many refreshes run at once; the rest wait their turn (and see their place in the queue).
+# The Starter server (512 MB) is comfortable with 2.
+MAX_RUNS = max(1, int(os.environ.get("MAX_RUNS", "2")))
+_SLOTS = threading.BoundedSemaphore(MAX_RUNS)
+_QUEUE: List["Job"] = []
+_QUEUE_LOCK = threading.Lock()
+
+
+def _show_queue():
+    with _QUEUE_LOCK:
+        for i, j in enumerate(_QUEUE):
+            j.stage = (f"Waiting for a free slot - {MAX_RUNS} refreshes are already running"
+                       + (f", and {i} more waiting ahead of you" if i else "") + "...")
 
 
 class Job:
@@ -125,7 +163,7 @@ class Job:
         self.html, self.page_url, self.sitemap_url, self.domain = html, page_url, sitemap_url, domain
         # queued -> preparing -> before_ready -> mapping -> map_ready -> linking -> done | error
         self.status = "queued"
-        self.stage = "Waiting for the previous refresh to finish..."
+        self.stage = "Starting..."
         self.lines: List[str] = []
         self.created = time.time()
         self.result: Dict = {}
@@ -211,8 +249,15 @@ class PastedSite:
 # The job
 # --------------------------------------------------------------------------
 def run_job(job: Job):
-    with RUN_LOCK:
-        TEE.job = job
+    with _QUEUE_LOCK:
+        _QUEUE.append(job)
+    _show_queue()
+    _SLOTS.acquire()
+    with _QUEUE_LOCK:
+        _QUEUE.remove(job)
+    _show_queue()
+    try:
+        CURRENT_JOB.set(job)
         try:
             _run(job)
         except ValueError as exc:
@@ -221,11 +266,13 @@ def run_job(job: Job):
             traceback.print_exc()
             job.error, job.status = f"{type(exc).__name__}: {exc}", "error"
         finally:
-            TEE.job = None
             try:
                 save_run(job)
             except Exception:
                 traceback.print_exc()          # saving must never break a run
+    finally:
+        TEE.done(job)
+        _SLOTS.release()                       # the next refresh in the queue starts now
 
 
 def _slug(s: str, n: int = 50) -> str:
@@ -247,7 +294,7 @@ def save_run(job: Job):
     s = job.saved
     host = urlparse((s.get("page") or {}).get("url", "")).netloc or "unknown-site"
     name = f"{time.strftime('%Y%m%d-%H%M%S', time.localtime(job.created))}_{_slug(host, 30)}_" \
-           f"{_slug(urlparse((s.get('page') or {}).get('url', '')).path, 40)}"
+           f"{_slug(urlparse((s.get('page') or {}).get('url', '')).path, 40)}_{job.id[:6]}"   # two runs never share a folder
     d = os.path.join(RUNS_DIR, name)
     os.makedirs(d, exist_ok=True)
     import json as _json
@@ -450,12 +497,19 @@ def _run(job: Job):
 
     # the site's topical map: loaded, or built once (the post is placed into it during linking)
     host = urlparse(page["url"]).netloc.lower()
-    m = tm.load_map(host)
-    if m is None:
-        job.set("mapping", f"Building {host}'s topical map (once per site, a few minutes)...")
-        fwd = _MapProgress(job)
-        m = tm.build_from_pages(fwd, host, site, [{"url": p["url"], "title": p["title"], "meta": p["meta"],
-                                                   "type": p["page_type"]} for p in pages], sitemaps)
+    lock = tm.host_lock(host)
+    if not lock.acquire(blocking=False):  # another refresh of this site is building / updating its map
+        job.set("mapping", f"Another refresh is working on {host}'s topical map - using it as soon as it's ready...")
+        lock.acquire()
+    try:
+        m = tm.load_map(host)
+        if m is None:
+            job.set("mapping", f"Building {host}'s topical map (once per site, a few minutes)...")
+            fwd = _MapProgress(job)
+            m = tm.build_from_pages(fwd, host, site, [{"url": p["url"], "title": p["title"], "meta": p["meta"],
+                                                       "type": p["page_type"]} for p in pages], sitemaps)
+    finally:
+        lock.release()
     before_map = copy.deepcopy(m)
     job.result["map_before"] = map_view(before_map)
     job.set("map_ready", f"Topical map: {len(m['broad'])} broad topics, {len(m['topics'])} subtopics, "
