@@ -75,7 +75,9 @@ class KeepEditorLinksTest(unittest.TestCase):
         prompt = build_batch_user_prompt([(n, c)], must_link={"n1"}, reword_first={"n1"}, keep_links=True)
         self.assertIn("REWORD FIRST", prompt)
         self.assertIn("Prefer GENERATED_INJECTION", prompt)
-        self.assertIn("EXISTING LINKS ARE FIXED", prompt)
+        import llm_proposer_minimax as mm
+        self.assertIn("Never touch, overlap or put an anchor inside an EXISTING LINK", mm.SYSTEM_PROMPT)
+        self.assertNotIn("URL_REPLACE", mm.SYSTEM_PROMPT, "the slim prompt only knows how to add links")
         plain = build_batch_user_prompt([(n, c)], must_link={"n1"})
         self.assertNotIn("REWORD FIRST", plain)          # a "check out our guide on X" paragraph: link X as written
         self.assertNotIn("EXISTING LINKS ARE FIXED", plain)

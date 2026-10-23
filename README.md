@@ -369,6 +369,10 @@ main functions.
 | `EDITOR_REVIEW` | 1 | Jev re-checks every editor link; it moves to another page only when that page fits the editor's words clearly better |
 | `EDITOR_SWAP_MIN` / `EDITOR_SWAP_MARGIN` | 0.75 / 0.20 | how sure, and how much better than the editor's page, the new page must be (Jev's Choice must pick it too); always marked for review |
 | `ANCHOR_CHECK` | 1 | Jev picks how many words each anchor covers (the matched words, or up to `ANCHOR_SHIFT`=3 words wider / narrower, same sentence) |
+| `REWORD_CHECK` / `REWORD_KEEP` | 1 / 0.60 | Jev checks every MiniMax rewording (names the page, sentence still reads right) and drops it below this score |
+| `MINIMAX_PARALLEL` | 4 | MiniMax requests at once - one paragraph each (`MINIMAX_PARAGRAPHS_PER_REQUEST`, default 1); a failure only costs that paragraph |
+| `MINIMAX_TIMEOUT` | 300 | seconds without any streamed data before a request counts as stalled (then retried with less thinking) |
+| `MINIMAX_PROMPT` | slim | `slim`: MiniMax only adds links (INJECTION / GENERATED_INJECTION) on Jev's page; `full`: the old six-operation prompt |
 | `JEV_MOCK` | 0 | 1 = offline fake Jev (free, meaningless) |
 | `MAX_ANCHOR_WORDS` / `MAX_REWORD_WORDS` | 5 / 6 | MiniMax anchor limits |
 

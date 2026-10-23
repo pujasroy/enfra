@@ -776,6 +776,39 @@ def refine_anchors(jev, items: List[Dict]) -> List[Tuple[int, str]]:
     return out
 
 
+# --------------------------------------------------------------------------
+# MiniMax's rewordings: Jev checks each one
+# --------------------------------------------------------------------------
+REWORD_CHECK = os.environ.get("REWORD_CHECK", "1") == "1"
+REWORD_KEEP = _f("REWORD_KEEP", "0.60")
+Q_REWORD = ("In `paragraph`, the words `original` would be replaced by `reworded`, and `reworded` would become "
+            "a link to `page`. Does `reworded` clearly name what `page` covers, and does the sentence still "
+            "mean the same thing and read naturally with it?")
+REWORD_TRUE = ("Yes: the new words name the page's subject, and the sentence keeps its meaning, grammar and "
+               "tone - an editor could have written it")
+REWORD_FALSE = ("No: the new words don't really name the page, change what the sentence says, or read "
+                "awkwardly or forced")
+
+
+def judge_rewordings(jev, items: List[Tuple[str, str, str, object]], stage: str = "anchors") -> List[float]:
+    """items: (paragraph, original words, reworded anchor, target page) -> Jev yes/no score for each."""
+    if not items:
+        return []
+    spec = {}
+    for i, (text, original, reworded, page) in enumerate(items):
+        kind = page_types.label(getattr(page, "page_type", "blog"))
+        spec[f"q{i}"] = {"type": "noul", "criteria": {"true": REWORD_TRUE, "false": REWORD_FALSE},
+                         "instructions": {"paragraph": text[:2000], "original": original, "reworded": reworded,
+                                          "page": {"title": page.title, **({"page_type": kind} if kind else {}),
+                                                   **({"outline": page.outline} if getattr(page, "outline", "") else {})},
+                                          "question": Q_REWORD}}
+    ans: Dict = {}
+    keys = list(spec)
+    for s in range(0, len(keys), 32):
+        ans.update(jev.ask(stage, {"task": "is this rewording a good link?"}, {k: spec[k] for k in keys[s:s + 32]}))
+    return [ans.get(f"q{i}", {}).get("noul", 0.0) for i in range(len(items))]
+
+
 def link_budget(nodes) -> int:
     """The most links a post may get - a loose anti-spam ceiling, not a target. Every link that clears
     the quality bars is placed until this is reached (rarely: 1 link per 50 words by default)."""

@@ -45,7 +45,7 @@ import re
 import time
 from typing import Dict, List, Optional, Set, Tuple
 
-from openai import APIConnectionError, APIStatusError, OpenAI, RateLimitError
+from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI, RateLimitError
 
 from models import Candidate, LinkableNode, LinkProposal
 
@@ -54,12 +54,22 @@ MINIMAX_MODEL = os.environ.get("MINIMAX_MODEL", "MiniMax-M3")
 _MAX_PROMPT_TOKENS_PER_REQUEST = int(os.environ.get("MINIMAX_MAX_PROMPT_TOKENS_PER_REQUEST", "20000"))
 _MAX_OUTPUT_TOKENS = int(os.environ.get("MINIMAX_MAX_OUTPUT_TOKENS", "28000"))
 _MAX_ATTEMPTS = 5                 # connection / server errors
+# M3 thinks before it answers: a request with several paragraphs can take minutes. One clear
+# timeout here; the SDK's own silent retries are off, so the log shows every wait.
+_TIMEOUT_SECONDS = float(os.environ.get("MINIMAX_TIMEOUT", "300"))
 _BASE_BACKOFF_SECONDS = 3
 _MAX_RATE_LIMIT_ATTEMPTS = 3
 _RATE_LIMIT_RETRY_SECONDS = 20
 CACHE_PATH = data_dir.path("llm_proposal_cache.json")
 # Bump when the prompt changes, so answers to an older prompt aren't reused from the cache.
-_PROMPT_VERSION = "anchor-style-v4-reword-first"
+_PROMPT_VERSION = "v5-slim-two-ops"
+# one paragraph per request, this many at once: each answer comes back in about the time of one
+# paragraph, and a failure only costs that paragraph (MINIMAX_PARAGRAPHS_PER_REQUEST > 1 = batches)
+_PER_REQUEST = int(os.environ.get("MINIMAX_PARAGRAPHS_PER_REQUEST", "1"))
+_PARALLEL = max(1, int(os.environ.get("MINIMAX_PARALLEL", "4")))
+# "full" = the old prompt with all six operations (editing existing links too). The default asks
+# only for what the engine uses MiniMax for: the words a new link sits on.
+FULL_PROMPT = os.environ.get("MINIMAX_PROMPT", "slim") == "full"
 
 
 # ==========================================================================
@@ -229,7 +239,43 @@ ANCHOR STYLE (strict - these override anything above):
   - If the node doesn't genuinely talk about what the target page is about,
     propose nothing for that node.
 """
-SYSTEM_PROMPT = BATCH_SYSTEM_PROMPT + SCHEMA_INSTRUCTIONS + ANCHOR_STYLE_RULES
+FULL_SYSTEM_PROMPT = BATCH_SYSTEM_PROMPT + SCHEMA_INSTRUCTIONS + ANCHOR_STYLE_RULES
+
+# What MiniMax is for now: the page is already chosen (Jev); MiniMax only picks or rewords the words
+# the link sits on. Two operations, short instructions - less to think about, nothing to contradict.
+LINK_SYSTEM_PROMPT = """You write internal links for a blog post. You get a paragraph (sometimes a few, each
+under a "--- NODE <id> ---" header) and, for each, the site page(s) to link from it. The page was
+already chosen by a separate relevance check: your only job is the WORDS the link sits on.
+
+Two operations, nothing else:
+  INJECTION - link 1-4 words that are already in the paragraph, copied verbatim. Use it when those
+    words clearly name what the page covers ("content decay" for a content-decay guide).
+  GENERATED_INJECTION - reword a short phrase that is already in the paragraph (existing_plain_text:
+    at most 6 words, copied verbatim, not part of a link) into a 2-6 word anchor that names what the
+    page covers (generated_text). Use it when the paragraph talks about the page's subject only in
+    loose words ("pages losing traction" -> "decaying content pages"). The sentence must keep its
+    meaning, stay grammatical and read naturally; keep the capitalisation style. An editor reviews
+    every rewording.
+
+Rules:
+  - Words come from THAT node's TEXT only - never from CONTEXT (background only) or another node.
+  - Never touch, overlap or put an anchor inside an EXISTING LINK, and never use RESERVED words.
+  - An anchor names the page's concept as a noun phrase: never a whole clause, a verb phrase or a
+    sentence fragment, and it never starts or ends on a small word (of, for, the, and, with, during...).
+  - target_post_id must be one listed for that node. At most one edit per page; a MUST LINK line says
+    which pages must be linked there, a REWORD FIRST line says rewording is preferred.
+  - If any link to a page would read wrong in this paragraph, leave that page out. Fewer edits is fine.
+"""
+LINK_SCHEMA = """
+Respond with ONE JSON object: {"proposals": [ ... ]} - each proposal has:
+  node_id (string), operation ("INJECTION" or "GENERATED_INJECTION"), target_post_id (integer),
+  new_anchor_text (string: the verbatim words for INJECTION; the same text as generated_text for
+  GENERATED_INJECTION), existing_plain_text (GENERATED_INJECTION only: the verbatim words being
+  reworded; otherwise null), generated_text (GENERATED_INJECTION only; otherwise null),
+  reason (string, short, optional).
+Output only the JSON object - no code fences, no prose.
+"""
+SYSTEM_PROMPT = FULL_SYSTEM_PROMPT if FULL_PROMPT else LINK_SYSTEM_PROMPT + LINK_SCHEMA
 
 _CONTEXT_CHARS = 400   # surrounding-paragraph text per neighbour, so context doesn't balloon the prompt
 
@@ -278,7 +324,7 @@ def build_batch_user_prompt(nodes_and_candidates: List[Tuple[LinkableNode, List[
     reserved = reserved or {}
     reword_first = reword_first or set()
     lines: List[str] = []
-    if keep_links:
+    if keep_links and FULL_PROMPT:          # the slim prompt never edits existing links anyway
         lines += [KEEP_LINKS_NOTE, ""]
     keys = {tuple(sorted((c.target_post_id, c.title, c.url) for c in cands)) for _, cands in nodes_and_candidates}
     shared = nodes_and_candidates[0][1] if len(keys) == 1 and nodes_and_candidates else None
@@ -383,26 +429,52 @@ def _get_client() -> OpenAI:
         api_key = os.environ.get("MINIMAX_API_KEY")
         if not api_key:
             raise RuntimeError("MINIMAX_API_KEY is not set (put it in .env or the environment).")
-        _client = OpenAI(api_key=api_key, base_url=MINIMAX_BASE_URL, timeout=120.0)
+        _client = OpenAI(api_key=api_key, base_url=MINIMAX_BASE_URL, timeout=_TIMEOUT_SECONDS, max_retries=0)
     return _client
 
 
 def _call_with_retry(user_prompt: str, system_prompt: str):
     """
-    One chat completion. Rate limit (429): wait (Retry-After) and retry. Connection or
-    5xx error: exponential back-off. Any other 4xx: raise - retrying won't fix it. Asks
-    for JSON mode first and drops it once if MiniMax rejects the parameter (400).
+    One chat completion, STREAMED: M3 thinks before it answers, and a streamed answer keeps the
+    connection busy the whole time instead of sitting silent until a timeout. Returns an object
+    shaped like a normal response (.choices[0].message.content / .reasoning_content,
+    .choices[0].finish_reason). Rate limit (429): wait (Retry-After) and retry. Connection, 5xx
+    or a stall: back off and retry (after a stall, with less thinking). Other 4xx: raise.
+    Asks for JSON mode first and drops it once if MiniMax rejects the parameter (400).
     """
+    from types import SimpleNamespace as NS
     client = _get_client()
-    json_mode, server_errors, rate_limits = True, 0, 0
+    json_mode, server_errors, rate_limits, quick = True, 0, 0, False
     while True:
+        t0 = time.time()
         try:
-            kwargs = dict(model=MINIMAX_MODEL, temperature=0.1, max_tokens=_MAX_OUTPUT_TOKENS,
+            kwargs = dict(model=MINIMAX_MODEL, temperature=0.1, max_tokens=_MAX_OUTPUT_TOKENS, stream=True,
                           messages=[{"role": "system", "content": system_prompt},
                                     {"role": "user", "content": user_prompt}])
             if json_mode:
                 kwargs["response_format"] = {"type": "json_object"}
-            return client.chat.completions.create(**kwargs)
+            if quick:                      # after a stall: think less, answer sooner
+                kwargs["extra_body"] = {"reasoning_effort": "low"}
+            out, thought, finish = [], [], None
+            for chunk in client.chat.completions.create(**kwargs):
+                if not getattr(chunk, "choices", None):
+                    continue
+                c = chunk.choices[0]
+                finish = getattr(c, "finish_reason", None) or finish
+                d = c.delta
+                if getattr(d, "reasoning_content", None):
+                    thought.append(d.reasoning_content)
+                if getattr(d, "content", None):
+                    out.append(d.content)
+            msg = NS(content="".join(out), reasoning_content="".join(thought))
+            return NS(choices=[NS(message=msg, finish_reason=finish)])
+        except APITimeoutError:
+            server_errors += 1
+            if server_errors >= _MAX_ATTEMPTS:
+                raise
+            print(f"  [minimax] nothing received for {time.time() - t0:.0f}s (stalled) - asking again with "
+                  f"less thinking (retry {server_errors}/{_MAX_ATTEMPTS})")
+            quick = True
         except RateLimitError as e:
             rate_limits += 1
             if rate_limits >= _MAX_RATE_LIMIT_ATTEMPTS:
@@ -416,6 +488,10 @@ def _call_with_retry(user_prompt: str, system_prompt: str):
         except (APIConnectionError, APIStatusError) as e:
             status = getattr(e, "status_code", None)
             if status is not None and status < 500:
+                if quick and status == 400 and "reasoning" in str(e).lower():
+                    print("  [minimax] reasoning_effort not accepted - retrying without it")
+                    quick = False
+                    continue
                 if json_mode and status == 400:
                     print("  [minimax] JSON mode rejected (400) - retrying once without it")
                     json_mode = False
@@ -482,6 +558,11 @@ def _call_minimax_for_batch(batch, all_nodes_in_order, must_link=None, reserved=
     return [LinkProposal.model_validate(item) for item in items], user_prompt, raw
 
 
+class ProposalList(list):
+    """A list of proposals that also says which paragraphs got no answer (.failed)."""
+    failed: List[str] = []
+
+
 def propose_edits_for_nodes_batch(nodes_and_candidates: List[Tuple[LinkableNode, List[Candidate]]],
                                   all_nodes_in_order: Optional[List[LinkableNode]] = None,
                                   return_debug: bool = False, must_link: Optional[Set[str]] = None,
@@ -515,18 +596,46 @@ def propose_edits_for_nodes_batch(nodes_and_candidates: List[Tuple[LinkableNode,
     if items and len(to_ask) < len(items):
         print(f"{len(items) - len(to_ask)} paragraph(s) answered from the MiniMax cache (free).")
     prompts, raws = [], []
-    batches = _split_into_batches(to_ask, all_nodes_in_order, must_link, reserved, reword_first,
-                                  keep_links) if to_ask else []
-    for i, batch in enumerate(batches, start=1):
-        print(f"Calling MiniMax ({MINIMAX_MODEL}) with {len(batch)} paragraph(s), request {i}/{len(batches)}...")
-        got, prompt, raw = _call_minimax_for_batch(batch, all_nodes_in_order, must_link, reserved, reword_first,
-                                                   keep_links)
+    if _PER_REQUEST <= 1:
+        batches = [[item] for item in to_ask]
+    else:
+        batches = _split_into_batches(to_ask, all_nodes_in_order, must_link, reserved, reword_first,
+                                      keep_links) if to_ask else []
+    if batches:
+        print(f"Calling MiniMax ({MINIMAX_MODEL}) for {len(to_ask)} paragraph(s): {len(batches)} request(s), "
+              f"{min(_PARALLEL, len(batches))} at a time...")
+
+    def run(batch):
+        t0 = time.time()
+        try:
+            got, prompt, raw = _call_minimax_for_batch(batch, all_nodes_in_order, must_link, reserved,
+                                                       reword_first, keep_links)
+            print(f"  [minimax] {', '.join(n.node_id for n, _ in batch)}: {len(got)} edit(s) in {time.time() - t0:.0f}s")
+            return batch, (got, prompt, raw), None
+        except Exception as exc:          # this paragraph only: the others still come back
+            print(f"  [minimax] {', '.join(n.node_id for n, _ in batch)}: failed after {time.time() - t0:.0f}s "
+                  f"({type(exc).__name__}: {str(exc)[:160]})")
+            return batch, None, exc
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=_PARALLEL) as ex:
+        results = list(ex.map(run, batches))
+    failed: List[str] = []
+    for batch, ok, exc in results:
+        if ok is None:
+            failed += [n.node_id for n, _ in batch]
+            continue
+        got, prompt, raw = ok
         prompts.append(prompt)
         raws.append(raw)
         for node, cands in batch:       # cache each paragraph's own answer (an empty list is an answer too)
             mine = [p for p in got if p.node_id == node.node_id]
             _cache_put(key(node, cands), mine)
             proposals.extend(mine)
+    if results and all(ok is None for _, ok, _ in results):
+        raise results[0][2]               # nothing came back at all: the caller says so
+    proposals = ProposalList(proposals)
+    proposals.failed = failed             # paragraphs MiniMax couldn't answer (the run notes them)
     if return_debug:
         return proposals, ("\n\n---BATCH---\n\n".join(prompts) or None), ("\n\n---BATCH---\n\n".join(raws) or None)
     return proposals

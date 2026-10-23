@@ -250,6 +250,9 @@ class ClusterPipelineTest(unittest.TestCase):
     applied as a short rewording that needs review; the hub is linked on its phrase."""
 
     def test_end_to_end(self):
+        old = tl.REWORD_CHECK
+        tl.REWORD_CHECK = False                       # Jev's rewording check has its own tests
+        self.addCleanup(setattr, tl, "REWORD_CHECK", old)
         import pipeline
         from models import LinkProposal, Operation
         html = ("<p>Our team updated forty old articles last quarter and traffic came back fast.</p>"

@@ -384,9 +384,9 @@ class CrowdingTest(unittest.TestCase):
         got = term_linker.select_links(found, order, budget=5, crowd=term_linker.Crowding(nodes, on=False))
         self.assertEqual([t.node_id for t in got], [nodes[0].node_id])
 
-    def test_stretch_limit_spreads_links(self):
-        # 6 consecutive 30-word paragraphs (180 words), one term each: at most CROWD_MAX
-        # links in any ~CROWD_SPAN-word stretch, so they can't all be linked
+    def test_stacking_never_costs_a_link(self):
+        # 6 consecutive 30-word paragraphs, one term each, a stretch limit of 2 links per ~90 words:
+        # each page has ONE mention, so every link stays - stacked rather than dropped
         nodes = self._nodes("".join(f"<p>term{i} {self.W}</p>" for i in range(6)))
         inv = TermTest._inv(self, [f"Term{i}" for i in range(6)])
         T = term_linker.TermLink
@@ -398,10 +398,26 @@ class CrowdingTest(unittest.TestCase):
             got = term_linker.select_links(found, order, budget=10, crowd=term_linker.Crowding(nodes, on=True))
         finally:
             term_linker.CROWD_SPAN, term_linker.CROWD_MAX = old
-        idx = [order[t.node_id] for t in got]
-        for a in range(len(nodes)):                       # any 3 paragraphs (90 words): <= 2 links
-            self.assertLessEqual(sum(1 for i in idx if a <= i < a + 3), 2)
-        self.assertGreaterEqual(len(got), 3)
+        self.assertEqual(len(got), 6)
+
+    def test_stacked_link_moves_to_a_calm_mention(self):
+        # paragraphs 0-2 are busy; page 3 is also mentioned in calm paragraph 5 -> it moves there
+        nodes = self._nodes("".join(f"<p>term{i} {self.W}</p>" for i in range(6)))
+        inv = TermTest._inv(self, [f"Term{i}" for i in range(6)])
+        T = term_linker.TermLink
+        p = lambda i: nodes[i].node_id
+        found = [T(p(0), "term0", 0, inv.get(1), 0.95, 0.5), T(p(1), "term1", 0, inv.get(2), 0.94, 0.5),
+                 T(p(2), "term3", 0, inv.get(4), 0.90, 0.5), T(p(5), "term3", 0, inv.get(4), 0.70, 0.5)]
+        order = {n.node_id: i for i, n in enumerate(nodes)}
+        old = (term_linker.CROWD_SPAN, term_linker.CROWD_MAX)
+        term_linker.CROWD_SPAN, term_linker.CROWD_MAX = 90, 2
+        try:
+            got = term_linker.select_links(found, order, budget=10, crowd=term_linker.Crowding(nodes, on=True))
+        finally:
+            term_linker.CROWD_SPAN, term_linker.CROWD_MAX = old
+        where = {t.page.id: t.node_id for t in got}
+        self.assertEqual(len(got), 3)
+        self.assertEqual(where[4], p(5))                  # the calm mention, not the busy stretch
 
     def test_short_list_items_may_each_have_a_link(self):
         nodes = self._nodes("<p>Related reading:</p><ul>" + "".join(
@@ -614,6 +630,8 @@ class MultiHostAndLanguageTest(unittest.TestCase):
 class RoundFourFixesTest(unittest.TestCase):
     def test_stage1_runs_on_small_sites_above_the_minimum(self):
         wp = FakeWP(n_filler=60)                       # 66 pages: above 40, below 254
+        if os.path.exists(jev_linker.STAGE1_CACHE_PATH):
+            os.remove(jev_linker.STAGE1_CACHE_PATH)    # an earlier test's shortlist would be "reused"
         res = pipeline.refresh_internal_links(1, wp, dry_run=True, inventory=Inventory("stage1_small_test"))
         self.assertGreater(res.jev_stats.calls["stage1"], 0)
         for sl in res.jev_stats.shortlists.values():
@@ -746,6 +764,11 @@ class RewordingTest(unittest.TestCase):
     """MiniMax may reword a short loose phrase into an anchor that names the page - always for review."""
 
     PHRASE = "pages that lost rankings"              # real text in FakeWP post 1's last paragraph
+
+    def setUp(self):                                 # these tests are about the rules; Jev's check has its own
+        old = term_linker.REWORD_CHECK
+        term_linker.REWORD_CHECK = False
+        self.addCleanup(setattr, term_linker, "REWORD_CHECK", old)
 
     def _run(self, existing, generated):
         wp = FakeWP(n_filler=0)

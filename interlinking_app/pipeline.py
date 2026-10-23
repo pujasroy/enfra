@@ -49,6 +49,7 @@ from typing import List, Dict, Tuple, Optional
 from urllib.parse import urlparse
 
 from parser import parse_post
+import llm_proposer_minimax as mm_proposer
 from llm_proposer_minimax import propose_edits_for_nodes_batch
 from link_health import find_broken_links, build_fix_for_broken_link
 from inventory import Inventory, Page
@@ -359,7 +360,9 @@ def refresh_internal_links(
             continue
         if d.source == "cluster" or getattr(d, "cue", False):
             must_link.add(node.node_id)
-        nodes_needing_llm.append((node, [_to_candidate(p) for p in d.targets]))
+        # the page is Jev's pick; MiniMax only writes the words (MINIMAX_PROMPT=full: Jev's top pages)
+        pages = d.targets if mm_proposer.FULL_PROMPT else [d.target]
+        nodes_needing_llm.append((node, [_to_candidate(p) for p in pages]))
 
     run_notes: List[str] = []
     llm_proposals: List[LinkProposal] = []
@@ -373,9 +376,20 @@ def refresh_internal_links(
             extra["keep_links"] = True
         try:
             llm_proposals = propose_edits_for_nodes_batch(nodes_needing_llm, all_nodes_in_order=parsed.nodes, **extra)
+            missed = getattr(llm_proposals, "failed", None) or []
+            if missed:
+                run_notes.append(f"MiniMax didn't answer for {len(missed)} paragraph(s) ({', '.join(missed[:6])}) - "
+                                 "their links were skipped; every other paragraph is unaffected.")
         except Exception as exc:       # MiniMax down / odd answer: keep everything that doesn't need it
             run_notes.append(f"MiniMax failed ({type(exc).__name__}: {str(exc)[:200]}) - the {len(nodes_needing_llm)} "
                              "link(s) it would have written were skipped; phrase links are unaffected.")
+        llm_proposals = list(llm_proposals)
+        # MiniMax only adds links (the slim prompt): anything else it sends back is refused here
+        if not mm_proposer.FULL_PROMPT:
+            adds = [p for p in llm_proposals if p.operation in _ADDS_A_LINK]
+            pre_rejected += [(p, f"MiniMax may only add a link ({p.operation.value} refused).")
+                             for p in llm_proposals if p.operation not in _ADDS_A_LINK]
+            llm_proposals = adds
         # MiniMax anchors with a comma: Jev decides whether the phrase is one name in that paragraph
         punct_ok = set()
         commas = [p for p in llm_proposals if term_linker.needs_punct_check(p.generated_text or p.new_anchor_text or "")
@@ -405,6 +419,27 @@ def refresh_internal_links(
                                         "only a short phrase may be reworded, never a sentence."))
             else:
                 proposals.append(p)
+
+    # every MiniMax rewording that passed the rules above: Jev checks the new words name the page
+    # and the sentence still reads right
+    from_mm = {id(p) for p in llm_proposals}
+    rew = [p for p in proposals if id(p) in from_mm and p.operation == Operation.GENERATED_INJECTION
+           and inv.get(p.target_post_id) is not None and p.existing_plain_text and p.generated_text]
+    if rew and term_linker.REWORD_CHECK:
+        try:
+            from jev_linker import JevClient
+            text_of = {n.node_id: n.text for n in parsed.nodes}
+            scores = term_linker.judge_rewordings(JevClient(stats=jev_stats), [
+                (text_of.get(p.node_id, ""), p.existing_plain_text, p.generated_text, inv.get(p.target_post_id))
+                for p in rew])
+            bad = {id(p): sc for p, sc in zip(rew, scores) if sc < term_linker.REWORD_KEEP}
+            pre_rejected += [(p, f'Jev: rewording "{p.existing_plain_text}" -> "{p.generated_text}" doesn\'t clearly '
+                                 f"name the page or reads wrong (score {bad[id(p)]:.2f}, needs "
+                                 f"{term_linker.REWORD_KEEP:.2f}).") for p in rew if id(p) in bad]
+            proposals = [p for p in proposals if id(p) not in bad]
+            jev_stats.rewordings = (len(rew), len(rew) - len(bad))
+        except Exception as exc:      # no answer: rewordings stay (each is marked for review anyway)
+            run_notes.append(f"Rewording check skipped ({type(exc).__name__}) - rewordings kept for review.")
 
     # STEP 3.8: editor links Jev found a clearly better page for (jev_linker.review_editor_links):
     # same words, new destination. The ONLY change ever made to an editor's link.
