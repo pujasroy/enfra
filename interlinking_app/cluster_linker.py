@@ -15,11 +15,13 @@ WHAT "THE CLUSTER" IS
     spokes   the other pages of the subtopic
 
 WHICH CLUSTER PAGES THE POST SHOULD LINK
-  One Jev Noul per cluster page: "is `page` closely related to `article`?"
-    the post is a spoke  -> its hub (fit >= CLUSTER_HUB_MIN) + up to CLUSTER_SIBLINGS spokes
-    the post is the hub  -> up to CLUSTER_SPOKES spokes
-  Spokes need fit >= CLUSTER_SIBLING_MIN. Pages the post already links (an existing link or
-  a term link chosen this run) count as done.
+  EVERY page of the post's subtopic(s): its introduction page(s) first, then the rest, closest
+  first. Then pages of the same BROAD topic (other subtopics) that Jev rates closely related
+  (fit >= CLUSTER_BROAD_MIN). One Jev Noul per page: "is `page` closely related to `article`?"
+  - that score only orders the subtopic pages; it never drops one.
+  Only a huge cluster is capped: at most 1 cluster link per CLUSTER_WORDS_PER_LINK words of the
+  post (pages the editor already linked count first). Cluster links don't count toward the
+  anti-spam ceiling of the other links. Pages the post already links count as done.
 
 HOW EACH MISSING ONE GETS LINKED
   a  a phrase in the post already names it: Jev scored that phrase -> page during the term
@@ -29,17 +31,17 @@ HOW EACH MISSING ONE GETS LINKED
   b  no phrase names it: one Jev Choice picks the paragraph where it fits best ("none"
      allowed); MiniMax then links words there, or rewords at most 6 words into an anchor
      (GENERATED_INJECTION, always marked for human review).
-  Crowding and the 2-links-per-paragraph limit apply as everywhere else.
+  A calm spot is tried first (crowding / 2 links per paragraph); if none fits, the link stacks
+  rather than being dropped. Several cluster pages may share a paragraph - MiniMax links them all.
 
 MAIN NAMES
   plan_cluster(...) -> ClusterPlan   targets, new term links, paragraphs for MiniMax, a note
 
 SETTINGS (environment)
   CLUSTER_LINKS         1     0 = off (topic order still runs)
-  CLUSTER_HUB_MIN       0.40  fit the hub needs
-  CLUSTER_SIBLING_MIN   0.60  fit a spoke needs
-  CLUSTER_SIBLINGS      4     spokes a spoke post links at most
-  CLUSTER_SPOKES        8     spokes the hub post links at most
+  CLUSTER_BROAD_MIN     0.60  fit a same-broad-topic page (another subtopic) needs
+  CLUSTER_BROAD_RATED   200   broad-topic pages rated at most (introduction pages first)
+  CLUSTER_WORDS_PER_LINK 50   the cap for huge clusters: 1 cluster link per this many words
   CLUSTER_TERM_MIN      0.40  term-trace fit that's enough for a cluster page's phrase
 """
 from __future__ import annotations
@@ -59,10 +61,9 @@ def _f(name, d):
 
 
 ON = os.environ.get("CLUSTER_LINKS", "1") == "1"
-HUB_MIN = _f("CLUSTER_HUB_MIN", "0.40")
-SIBLING_MIN = _f("CLUSTER_SIBLING_MIN", "0.60")
-MAX_SIBLINGS = int(_f("CLUSTER_SIBLINGS", "4"))
-MAX_SPOKES = int(_f("CLUSTER_SPOKES", "8"))
+BROAD_MIN = _f("CLUSTER_BROAD_MIN", "0.60")
+BROAD_RATED = int(_f("CLUSTER_BROAD_RATED", "200"))
+WORDS_PER_LINK = _f("CLUSTER_WORDS_PER_LINK", "50")
 TERM_MIN = _f("CLUSTER_TERM_MIN", "0.40")
 MAX_PARAGRAPH_OPTIONS = 120      # a Jev Choice takes up to 254 options; long posts are cut here
 PARAGRAPH_CHARS = 260
@@ -72,7 +73,7 @@ OPTION_CHARS_TOTAL = 18000       # all paragraph options together (~6k tokens), 
 @dataclass
 class ClusterTarget:
     page: object                 # inventory Page
-    kind: str                    # "hub" | "spoke"
+    kind: str                    # "hub" | "spoke" (same subtopic) | "broad" (same broad topic)
     fit: float                   # Jev: closely related to the post (0-1)
     status: str = "missing"      # "already linked" | "term" | "minimax" | "no place found"
     node_id: str = ""
@@ -82,7 +83,7 @@ class ClusterTarget:
 class ClusterPlan:
     targets: List[ClusterTarget] = field(default_factory=list)
     term_links: List = field(default_factory=list)                         # TermLink objects to add
-    minimax: List[Tuple[str, object, float]] = field(default_factory=list)  # (node_id, page, fit)
+    minimax: List[Tuple[str, object, float]] = field(default_factory=list)  # (node_id, page, fit); a node may repeat
     note: str = ""
     # every page of the cluster, chosen or not: {"page", "fit", "kind", "why"} (for the web app)
     rated: List[Dict] = field(default_factory=list)
@@ -105,6 +106,22 @@ def _cluster_pages(st, post_id: int, blocked: Set[int]) -> Tuple[List[int], Set[
     return pages, hubs, st.role.get(post_id) == "intro"
 
 
+def _broad_pages(st, post_id: int, blocked: Set[int], exclude: Set[int]) -> List[int]:
+    """Pages of the post's broad topic(s) outside its subtopics - introduction pages first."""
+    mine = set(st.broads_of.get(post_id, [])) or {st.topics[s]["broad"] for s in st.subs_of.get(post_id, [])}
+    if not mine:
+        return []
+    out = [pid for pid, bs in st.broads_of.items()
+           if pid != post_id and pid not in blocked and pid not in exclude and mine & set(bs)]
+    out.sort(key=lambda p: st.role.get(p) != "intro")
+    return out[:BROAD_RATED]
+
+
+def cluster_cap(words: int) -> int:
+    """Most cluster links a post this long gets - only bites on a huge cluster."""
+    return max(3, -(-int(words) // int(max(1, WORDS_PER_LINK))))
+
+
 def _rate(jev, post_state: Dict, pids: List[int], inv) -> Dict[int, float]:
     """One Jev yes/no per page: is it closely related to the article?"""
     import topic_maps as tm
@@ -123,16 +140,29 @@ def _rate(jev, post_state: Dict, pids: List[int], inv) -> Dict[int, float]:
     return {pid: ans.get(f"p{pid}", {}).get("noul", 0.0) for pid in pids}
 
 
-def choose_targets(st, inv, post_id: int, fits: Dict[int, float], hubs: Set[int], is_hub: bool) -> List[ClusterTarget]:
-    out: List[ClusterTarget] = []
-    if not is_hub:
-        best_hub = max((h for h in hubs if fits.get(h, 0) >= HUB_MIN), key=lambda h: fits[h], default=None)
-        if best_hub is not None:
-            out.append(ClusterTarget(inv.get(best_hub), "hub", fits[best_hub]))
-    spokes = sorted((pid for pid in fits if pid not in hubs and fits[pid] >= SIBLING_MIN), key=lambda p: -fits[p])
-    for pid in spokes[: MAX_SPOKES if is_hub else MAX_SIBLINGS]:
-        out.append(ClusterTarget(inv.get(pid), "spoke", fits[pid]))
-    return out
+def choose_targets(st, inv, post_id: int, fits: Dict[int, float], hubs: Set[int], is_hub: bool,
+                   sub_pages: List[int], broad_pages: List[int], cap: int,
+                   done: Set[int] = frozenset()) -> Tuple[List[ClusterTarget], Dict[int, str]]:
+    """
+    Every subtopic page (introduction pages first, then pages already linked, then closest first),
+    then broad-topic pages Jev rates closely related. Beyond `cap`, the rest wait.
+    Returns (targets, {page id: why it isn't a target}).
+    """
+    order = sorted(sub_pages, key=lambda p: (not (p in hubs and not is_hub), p not in done, -fits.get(p, 0.0)))
+    tiers = [(pid, "hub" if pid in hubs and not is_hub else "spoke") for pid in order]
+    close = [p for p in broad_pages if fits.get(p, 0.0) >= BROAD_MIN]
+    close.sort(key=lambda p: (p not in done, -fits.get(p, 0.0)))
+    tiers += [(pid, "broad") for pid in close]
+    out, why = [], {}
+    for pid, kind in tiers:
+        if len(out) >= cap:
+            why[pid] = f"beyond the {cap} cluster links a post this long gets"
+            continue
+        out.append(ClusterTarget(inv.get(pid), kind, fits.get(pid, 0.0)))
+    for pid in broad_pages:
+        if fits.get(pid, 0.0) < BROAD_MIN:
+            why[pid] = f"other subtopic, less related (fit {fits.get(pid, 0.0):.2f}, needs {BROAD_MIN:.2f})"
+    return out, why
 
 
 # ==========================================================================
@@ -156,63 +186,75 @@ def _from_trace(t: ClusterTarget, trace: Dict[str, List[Dict]], order: Dict[str,
     return term_linker.TermLink(nid, sp["term"], start, t.page, fit, 0.0, {})
 
 
-def _pick_paragraph(jev, post_state: Dict, t: ClusterTarget, options) -> Optional[str]:
-    """One Jev Choice: the paragraph where a link to this page fits best, or None."""
+def _pick_paragraphs(jev, post_state: Dict, targets: List[ClusterTarget], options) -> Dict[int, str]:
+    """Jev Choices, one per page, in one request: the paragraph where a link to it fits best.
+    {page id: node id} for the pages that got one ("none" is allowed)."""
     import topic_maps as tm
-    if not options:
-        return None
+    if not options or not targets:
+        return {}
     options = options[:MAX_PARAGRAPH_OPTIONS]
     chars = max(80, min(PARAGRAPH_CHARS, OPTION_CHARS_TOTAL // len(options)))   # stay within one request
     crit = {f"n_{n.node_id}": n.text[:chars] for n in options}
     crit["none"] = "No paragraph talks about what the page covers"
-    p = t.page
-    q = {"type": "choice", "criteria": crit, "instructions": {
-        "page": tm._page_obj(p.title, p.meta or "", getattr(p, "page_type", ""), getattr(p, "outline", "")),
-        "question": "In which paragraph of `article` would a link to `page` fit most naturally, "
-                    "because the paragraph talks about what `page` covers?"}}
-    ch = tm._ask(jev, "cluster", post_state, {"q": q}).get("q", {}).get("choice")
-    return ch[2:] if ch and ch != "none" else None
+    spec = {}
+    for t in targets:
+        p = t.page
+        spec[f"p{p.id}"] = {"type": "choice", "criteria": crit, "instructions": {
+            "page": tm._page_obj(p.title, p.meta or "", getattr(p, "page_type", ""), getattr(p, "outline", "")),
+            "question": "In which paragraph of `article` would a link to `page` fit most naturally, "
+                        "because the paragraph talks about what `page` covers?"}}
+    ans = tm._batched(jev, "cluster", post_state, spec)
+    out = {}
+    for t in targets:
+        ch = ans.get(f"p{t.page.id}", {}).get("choice")
+        if ch and ch != "none":
+            out[t.page.id] = ch[2:]
+    return out
 
 
 def plan_cluster(jev, st, inv, post_id: int, post_title: str, nodes, linkable, chosen, trace: Dict,
-                 order: Dict[str, int], crowd, blocked: Set[int], busy_nodes: Set[str],
-                 opening: Optional[str] = None) -> ClusterPlan:
+                 order: Dict[str, int], crowd, blocked: Set[int], busy_nodes: Set[str] = frozenset(),
+                 opening: Optional[str] = None, swapped: Optional[Dict[int, int]] = None) -> ClusterPlan:
     """
     nodes      every parsed node (existing links are read from them)
     linkable   nodes that may get a link
     chosen     term links already selected this run
-    busy_nodes paragraphs that already have a decision (no MiniMax edit there)
+    busy_nodes (kept for callers; paragraphs with other links may now also take cluster links)
+    swapped    {old page: new page} - editor links Jev repointed this run
     """
+    swapped = swapped or {}
     plan = ClusterPlan()
     pages, hubs, is_hub = _cluster_pages(st, post_id, blocked)
     if not st.subs_of.get(post_id):
         plan.note = "the post is in no subtopic of the map - no cluster links"
         return plan
-    if not pages:
-        plan.note = "the post's subtopic has no other pages yet"
+    broad = _broad_pages(st, post_id, blocked, set(pages))
+    if not pages and not broad:
+        plan.note = "the post's subtopic and broad topic have no other pages yet"
         return plan
     heads = [n.text for n in nodes if n.tag_name in ("h2", "h3")]
     intro = " ".join(n.text for n in linkable[:3])
     post_state = {"article": {"title": post_title, "headings": " | ".join(heads)[:2000], "intro": intro[:1200]}}
-    fits = _rate(jev, post_state, pages, inv)
-    plan.targets = choose_targets(st, inv, post_id, fits, hubs, is_hub)
-    chosen_ids = {t.page.id for t in plan.targets}
-    limit = MAX_SPOKES if is_hub else MAX_SIBLINGS
-    for pid in sorted(pages, key=lambda p: -fits.get(p, 0)):
-        hub = pid in hubs and not is_hub
-        bar = HUB_MIN if hub else SIBLING_MIN
-        why = ("chosen" if pid in chosen_ids else
-               f"less related (fit {fits.get(pid, 0):.2f}, needs {bar:.2f})" if fits.get(pid, 0) < bar else
-               "another intro page of the subtopic fits better" if hub else
-               f"beyond the {limit} closest spokes")
-        plan.rated.append({"page": inv.get(pid), "fit": fits.get(pid, 0.0), "kind": "hub" if pid in hubs else "spoke",
-                           "why": why})
+    fits = _rate(jev, post_state, pages + broad, inv)
 
     # already linked: an existing link in the post, or a term link chosen this run
     by_url = {norm_url(p.url): pid for pid, p in inv.pages.items()}
     base = inv.get(post_id).url if inv.get(post_id) else ""
     existing = {by_url.get(norm_url(urljoin(base, l.href))) for n in nodes for l in n.existing_links}
+    existing = (existing - set(swapped)) | set(swapped.values())
     linked = existing | {t.page.id for t in chosen}
+
+    words = sum(len(n.text.split()) for n in nodes if n.tag_name not in ("h1", "h2", "h3", "h4", "h5", "h6"))
+    cap = cluster_cap(words)
+    plan.targets, why = choose_targets(st, inv, post_id, fits, hubs, is_hub, pages, broad, cap, linked)
+    chosen_ids = {t.page.id for t in plan.targets}
+    for pid in sorted(pages + broad, key=lambda p: (p in broad, -fits.get(p, 0))):
+        kind = "broad" if pid in broad else "hub" if pid in hubs else "spoke"
+        if pid not in chosen_ids and pid in broad and fits.get(pid, 0) < BROAD_MIN:
+            continue                      # the many unrelated broad-topic pages aren't listed
+        plan.rated.append({"page": inv.get(pid), "fit": fits.get(pid, 0.0), "kind": kind,
+                           "why": "chosen" if pid in chosen_ids else why.get(pid, "not chosen")})
+
     per_node: Dict[str, int] = {}
     spans: Dict[str, List[Tuple[int, int]]] = {}
     for t in chosen:
@@ -222,39 +264,57 @@ def plan_cluster(jev, st, inv, post_id: int, post_title: str, nodes, linkable, c
         per_node[n.node_id] = per_node.get(n.node_id, 0) + len(n.existing_links)
     linkable_ids = {n.node_id for n in linkable}
 
-    def ok_node(nid):
+    def calm(nid):
         return nid in linkable_ids and per_node.get(nid, 0) < term_linker.MAX_LINKS_PER_NODE and crowd.fits(nid)
+
+    def ok_node(nid):          # stacking never costs a link: a busy paragraph is the last resort, not a no
+        return nid in linkable_ids
 
     def taken(nid, a, b):
         return any(a < y and x < b for x, y in spans.get(nid, []))
 
+    def note_link(nid):
+        per_node[nid] = per_node.get(nid, 0) + 1
+        crowd.add(nid)
+
     missing = []
+    by_phrase = {t.page.id: t.node_id for t in chosen}
     for t in plan.targets:
-        if t.page.id in linked:
-            t.status = "already linked"
+        if t.page.id in swapped.values():
+            t.status = "repointed"            # an editor link Jev moved to this page
             continue
-        tl = _from_trace(t, trace, order, ok_node, taken)
+        if t.page.id in existing:
+            t.status = "already linked"       # the editor's link, kept as published
+            continue
+        if t.page.id in by_phrase:
+            t.status, t.node_id = "term", by_phrase[t.page.id]   # the phrase step linked it this run
+            continue
+        tl = _from_trace(t, trace, order, calm, taken) or _from_trace(t, trace, order, ok_node, taken)
         if tl is not None:
             t.status, t.node_id = "term", tl.node_id
             plan.term_links.append(tl)
-            per_node[tl.node_id] = per_node.get(tl.node_id, 0) + 1
             spans.setdefault(tl.node_id, []).append((tl.start, tl.start + len(tl.anchor)))
-            crowd.add(tl.node_id)
+            note_link(tl.node_id)
             continue
         missing.append(t)
 
-    # no phrase names it: Jev picks a paragraph, MiniMax writes (or rewords) the anchor there
-    options = [n for n in linkable if n.node_id not in busy_nodes and n.node_id != opening
+    # no phrase names it: Jev picks a paragraph, MiniMax writes (or rewords) the anchor there.
+    # Calm paragraphs first, all in one request; pages that fit none of them get a second
+    # request over every paragraph (the link stacks rather than goes).
+    options = [n for n in linkable if n.node_id != opening
                and n.tag_name not in ("h1", "h2", "h3", "h4", "h5", "h6") and ok_node(n.node_id)
                and len(n.text.split()) >= 8]
-    used_nodes: Set[str] = set()
-    for t in missing:                  # best pages first; each takes a paragraph nobody else has
-        nid = _pick_paragraph(jev, post_state, t, [n for n in options if n.node_id not in used_nodes])
+    quiet = [n for n in options if calm(n.node_id)]
+    picks = _pick_paragraphs(jev, post_state, missing, quiet)
+    rest = [t for t in missing if t.page.id not in picks]
+    if rest and len(quiet) < len(options):
+        picks.update(_pick_paragraphs(jev, post_state, rest, options))
+    for t in missing:
+        nid = picks.get(t.page.id)
         if nid is None or not ok_node(nid):
             t.status = "no place found"
             continue
-        used_nodes.add(nid)
-        crowd.add(nid)
+        note_link(nid)
         t.status, t.node_id = "minimax", nid
         plan.minimax.append((nid, t.page, t.fit))
 
@@ -262,8 +322,9 @@ def plan_cluster(jev, st, inv, post_id: int, post_title: str, nodes, linkable, c
     sub_names = ", ".join(st.topics[s]["name"] for s in st.subs_of.get(post_id, []))
     counts = {k: sum(1 for t in plan.targets if t.status == k)
               for k in ("already linked", "term", "minimax", "no place found")}
-    plan.note = (f"post is a {role} of: {sub_names}; {len(pages)} cluster pages rated, {len(plan.targets)} chosen "
+    n_broad = sum(1 for t in plan.targets if t.kind == "broad")
+    plan.note = (f"post is a {role} of: {sub_names}; {len(pages)} subtopic pages + {n_broad} closely related "
+                 f"broad-topic pages aimed for (cap {cap}), {len(plan.targets)} targets "
                  f"({counts['already linked']} already linked, {counts['term']} by phrase, "
                  f"{counts['minimax']} to MiniMax, {counts['no place found']} no place found)")
     return plan
-

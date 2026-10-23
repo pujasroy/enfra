@@ -188,6 +188,11 @@ class PastedSite:
     def push_post_html(self, post_id, html):
         raise RuntimeError("the web demo never writes to a site")
 
+    # the editor's links are kept as published: never repaired, repointed or removed
+    @property
+    def repair_links(self) -> bool:
+        return not KEEP_EDITOR_LINKS
+
     def list_inventory(self):
         return [{"id": pid, "link": p["url"], "title": {"rendered": p["title"]}, "excerpt": {"rendered": ""},
                  "status": "publish", "modified": "", "meta_description": p.get("meta", ""),
@@ -232,7 +237,7 @@ def save_run(job: Job):
     runs/<time>_<site>_<post>/ (in the top folder) - a complete test case:
       input.html          what was pasted
       case.json           post, site, answer-key size, status / error
-      seed.json           the post (links removed) + every page of the site (title, meta, type)
+      seed.json           the post (as published, or links removed with KEEP_EDITOR_LINKS=0) + every page of the site
       gold.json           the post's original internal links = the answer key
       report_web.json     the engine's full output (edits, Jev scores per term, cost)
       report_web.html     before / after side by side, every edit with its reason
@@ -281,6 +286,15 @@ def save_run(job: Job):
 
 CLUSTER_STYLE = ("background:#E4E9FB;color:#1F45AF;padding:1px 4px;border-radius:3px;"
                  "font-weight:600;text-decoration:none;box-shadow:inset 0 -2px 0 #2D5BD8;")
+EDITOR_STYLE = ("color:#1C2B45;text-decoration:underline;text-decoration-color:#8793A6;"
+                "text-decoration-thickness:2px;text-underline-offset:3px;")
+EDITOR_TITLE = "Editor's link - kept exactly as published"
+REPOINT_STYLE = ("background:#FDF0D5;color:#7A4B00;padding:1px 4px;border-radius:3px;font-weight:600;"
+                 "text-decoration:none;box-shadow:inset 0 -2px 0 #C98A12;")
+REPOINT_TITLE = "Editor's link repointed: Jev found a clearly better page for these words"
+# the editor's internal links stay in the post (before AND after); KEEP_EDITOR_LINKS=0 = the old
+# test mode, where they are removed first and the engine is scored on finding them again
+KEEP_EDITOR_LINKS = os.environ.get("KEEP_EDITOR_LINKS", "1") == "1"
 
 
 class _MapProgress(tm.MapJob):
@@ -344,8 +358,11 @@ def cluster_view(stats, edits: List[Dict]) -> Dict:
         st = status.get(k)
         if e is not None:
             state, detail = "linked", f'"{e["anchor"]}" - {e["how"]}'
+        elif st == "repointed":
+            state, detail = "linked", "an editor's link, repointed here by Jev (a clearly better fit)"
         elif st == "already linked":
-            state, detail = "linked", "linked by the phrase match"
+            state, detail = "linked", ("the editor's link - kept as published" if KEEP_EDITOR_LINKS
+                                       else "linked by the phrase match")
         elif st in ("term", "minimax"):
             state, detail = "missed", "a link was proposed but didn't pass the checks"
         elif st == "no place found":
@@ -354,6 +371,17 @@ def cluster_view(stats, edits: List[Dict]) -> Dict:
             state, detail = "skipped", r["why"]
         pages.append({**r, "state": state, "detail": detail})
     return {"note": stats.cluster_note, "role": stats.cluster_role, "pages": pages}
+
+
+def _editor_keys(html: str, base: str, linkable: Dict[str, str]) -> set:
+    """(text, href) of every link in the post that points at a page of the site (not the post itself)."""
+    from urllib.parse import urljoin
+    out = set()
+    for a in BeautifulSoup(html, "html.parser").find_all("a", href=True):
+        target = linkable.get(mtc.norm(urljoin(base, a["href"].strip())))
+        if target and mtc.norm(target) != mtc.norm(base):
+            out.add((a.get_text(strip=True), a.get("href")))
+    return out
 
 
 def _run(job: Job):
@@ -368,15 +396,19 @@ def _run(job: Job):
     if not typed:
         raise ValueError("The sitemap lists no pages from this site.")
     linkable = {mtc.norm(u): u for u, _ in typed}
-    stripped, original = mtc.strip_internal_links(page["body_html"], page["url"], linkable)
+    stripped, original = mtc.strip_internal_links(page["body_html"], page["url"], linkable,
+                                                  unwrap=not KEEP_EDITOR_LINKS)
+    editor_keys = _editor_keys(stripped, page["url"], linkable) if KEEP_EDITOR_LINKS else set()
     job.saved.update({"page": page, "original": original})
     job.result.update({
         "post": {"url": page["url"], "title": page["title"]},
-        "before_html": stripped,
+        "before_html": _highlight(stripped, editor_keys, EDITOR_STYLE, EDITOR_TITLE),
+        "editor_links_kept": KEEP_EDITOR_LINKS,
         "original_links": [{"anchor": g["anchor_text"], "url": g["resolved_url"]} for g in original],
         "inventory_size": len(typed),
     })
-    job.set("before_ready", f"Removed {len(original)} internal links. Site inventory: {len(typed):,} pages.")
+    job.set("before_ready", (f"Kept the editor's {len(original)} internal links" if KEEP_EDITOR_LINKS else
+                             f"Removed {len(original)} internal links") + f". Site inventory: {len(typed):,} pages.")
 
     # titles + meta descriptions, fetched once per URL (cached on disk per site)
     site_key = urlparse(site).netloc
@@ -430,6 +462,15 @@ def _run(job: Job):
     for e in res.applied_edits:
         target = by_url.get((e.new_href or "").rstrip("/"), {})
         op = e.operation.value
+        if op == "URL_REPLACE":              # an editor link Jev moved to a clearly better page
+            old = by_url.get(urljoin(page["url"], e.match_href or "").rstrip("/"), {})
+            edits.append({"operation": op, "anchor": e.new_anchor_text, "url": e.new_href, "route": "repointed",
+                          "how": f'the editor linked these words to "{old.get("title") or e.match_href}"; '
+                                 "Jev rates this page a clearly better fit",
+                          "node": e.node_id, "page_title": target.get("title", ""),
+                          "page_type": target.get("page_type", ""), "was": None, "was_url": e.match_href,
+                          "needs_review": True, "reason": e.reason})
+            continue
         d = res.jev_decisions.get(e.node_id)
         phrase = d is not None and any(t.anchor == e.new_anchor_text and t.page.url.rstrip("/") == (e.new_href or "").rstrip("/")
                                        for t in d.term_links)
@@ -447,11 +488,15 @@ def _run(job: Job):
                       "page_title": target.get("title", ""), "page_type": target.get("page_type", ""),
                       "was": e.match_anchor_text if op == "GENERATED_INJECTION" else None,
                       "needs_review": bool(e.requires_review), "reason": e.reason})
-    edits.sort(key=lambda x: (x["route"] != "cluster",))
+    edits.sort(key=lambda x: {"cluster": 0, "repointed": 1}.get(x["route"], 2))
     added = _anchor_set(BeautifulSoup(res.new_html, "html.parser")) - _anchor_set(BeautifulSoup(stripped, "html.parser"))
+    repointed = {(e["anchor"].strip(), e["url"]) for e in edits if e["route"] == "repointed"}
+    added = {k for k in added if (k[0], k[1]) not in repointed}
     in_cluster = {k for k in added if mtc.norm(k[1] or "") in cluster_status}
     after = _highlight(res.new_html, in_cluster, CLUSTER_STYLE, "Cluster link (the post's own topic cluster)")
     after = _highlight(after, added - in_cluster, _ADDED_STYLE, "Paragraph match (keyword or intent)")
+    after = _highlight(after, editor_keys, EDITOR_STYLE, EDITOR_TITLE)
+    after = _highlight(after, repointed, REPOINT_STYLE, REPOINT_TITLE)
     job.result["cluster"] = cluster_view(stats, edits)
     orig_pages = {mtc.norm(g["resolved_url"]) for g in original}
     our_pages = {mtc.norm(e["url"]) for e in edits if e["url"]}
@@ -463,7 +508,8 @@ def _run(job: Job):
         "safety_passed": res.safety_check_passed,
         "needs_review": res.requires_review,
         "summary": {
-            "links_added": len(edits),
+            "links_added": sum(1 for e in edits if e["route"] != "repointed"),
+            "editor_repointed": sum(1 for e in edits if e["route"] == "repointed"),
             "cluster_links": sum(1 for e in edits if e["route"] == "cluster"),
             "paragraph_links": sum(1 for e in edits if e["route"] == "paragraph"),
             "original_links": len(original),

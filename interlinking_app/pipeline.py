@@ -13,8 +13,8 @@ THE STEPS, IN ORDER
   4  jev_linker.select_targets    Jev decides, per node, which page (if any) to link:
                                     a) term links: a phrase in the text -> the page that explains it
                                     b) fallback: no phrase matched, but Jev is very sure of a page
-                                  c) cluster links (TOPIC_PIPELINE=1): the post's hub and closest
-                                     spokes in the topic map (cluster_linker.py)
+                                  c) cluster links (TOPIC_PIPELINE=1): every page of the post's
+                                     subtopic + closely related pages of its broad topic (cluster_linker.py)
   5  link proposals                term links become INJECTION edits directly (anchor = the phrase);
                                   dead links become URL_REPLACE / REMOVE_LINK (no LLM);
                                   fallback nodes go to MiniMax, which writes the anchor
@@ -169,6 +169,9 @@ def _protected_links(html: str, site_domain: str):
 
 # operations that add a brand-new <a> (as opposed to editing an existing one)
 _ADDS_A_LINK = {Operation.INJECTION, Operation.GENERATED_INJECTION}
+# operations that change a link already in the post (never allowed when the editor's links are kept)
+_EDITS_EXISTING = {Operation.URL_REPLACE, Operation.STRING_REPLACE, Operation.URL_STRING_REPLACE,
+                   Operation.GENERATED_REPLACE, Operation.REMOVE_LINK}
 
 
 def _touches_protected_link(p: LinkProposal, site_domain: str) -> bool:
@@ -181,6 +184,8 @@ def _run_safety_checks(
     expected_removals: int = 0,
     site_domain: Optional[str] = None,
     added_links=None,
+    keep_all_links: bool = False,
+    repointed=None,
 ) -> Tuple[bool, List[str]]:
     """
     Point 6: pre-write safety net. Cheap structural assertions that catch
@@ -238,6 +243,18 @@ def _run_safety_checks(
                 "This tool never edits external links. Aborting write."
             )
 
+    # keep_all_links (the web app): every link already in the post - the editor's - must come
+    # through with the same href and the same text, as many times as before
+    if keep_all_links:
+        def every(soup):
+            return Counter((a.get("href", "").strip(), " ".join(a.get_text(" ", strip=True).split()))
+                           for a in soup.find_all("a"))
+        lost = every(orig_soup) - every(new_soup) - Counter(repointed or {})   # Jev's deliberate repoints
+        if lost:
+            ok = False
+            notes.append(f"EDITOR LINKS CHANGED: {list(lost.elements())[:3]} missing or altered - the editor's "
+                         "links are kept exactly as published. Aborting.")
+
     if not notes:
         notes.append(
             "Safety checks passed: image count unchanged, link count did not drop "
@@ -274,7 +291,8 @@ def refresh_internal_links(
     # STEP 1.5 (detect): dead existing links per node. Found first so those
     # nodes are always sent through Jev, even headings, for a repair target.
     broken_by_node = {}
-    for node in parsed.nodes:
+    # repair_links=False (the web app): the editor's links are kept exactly as published
+    for node in (parsed.nodes if getattr(wp, "repair_links", True) else []):
         broken = find_broken_links(node, wp, site_domain)
         if broken:
             broken_by_node[node.node_id] = broken
@@ -298,6 +316,9 @@ def refresh_internal_links(
     pre_rejected: List[Tuple[LinkProposal, str]] = []
     nodes_needing_llm: List[Tuple] = []
     must_link = set()
+    reserved: Dict[str, List[str]] = {}
+    reword_first = set()          # cluster paragraphs: no phrase names the page, so MiniMax rewords first
+    keep_links = not getattr(wp, "repair_links", True)   # the web app: editor links are never touched
     for node in parsed.nodes:
         d = decisions.get(node.node_id)
 
@@ -320,6 +341,16 @@ def refresh_internal_links(
                     proposals.append(fix)
             continue
 
+        # STEP 3a': cluster pages placed in this paragraph (cluster_linker.py) - MiniMax must link
+        # every one of them, next to any term links here (their words are reserved)
+        if d is not None and getattr(d, "cluster_pages", None):
+            must_link.add(node.node_id)
+            reword_first.add(node.node_id)
+            if d.term_links:
+                reserved[node.node_id] = [t.anchor for t in d.term_links]
+            nodes_needing_llm.append((node, [_to_candidate(p) for p in d.cluster_pages]))
+            continue
+
         # STEP 3b: fallback - a paragraph no term covered, where Jev is very
         # sure about a page. MiniMax picks the anchor.
         # STEP 3c: a cluster page no phrase names (cluster_linker.py) - MiniMax must link it
@@ -334,6 +365,12 @@ def refresh_internal_links(
     llm_proposals: List[LinkProposal] = []
     if nodes_needing_llm:
         extra = {"must_link": must_link} if must_link else {}
+        if reserved:
+            extra["reserved"] = reserved
+        if reword_first:
+            extra["reword_first"] = reword_first
+        if keep_links:
+            extra["keep_links"] = True
         try:
             llm_proposals = propose_edits_for_nodes_batch(nodes_needing_llm, all_nodes_in_order=parsed.nodes, **extra)
         except Exception as exc:       # MiniMax down / odd answer: keep everything that doesn't need it
@@ -369,16 +406,71 @@ def refresh_internal_links(
             else:
                 proposals.append(p)
 
+    # STEP 3.8: editor links Jev found a clearly better page for (jev_linker.review_editor_links):
+    # same words, new destination. The ONLY change ever made to an editor's link.
+    swap_ids, swapped_links = set(), Counter()
+    for sw in getattr(jev_stats, "editor_swaps", None) or []:
+        p = LinkProposal(node_id=sw["node_id"], operation=Operation.URL_REPLACE,
+                         existing_anchor_text=sw["anchor"], existing_href=sw["href"],
+                         new_anchor_text=sw["anchor"], target_post_id=sw["new"],
+                         reason=(f'Editor link repointed: "{sw["anchor"]}" fits '
+                                 f'{getattr(inv.get(sw["new"]), "title", sw["new"])} better (Jev fit {sw["new_fit"]:.2f}) '
+                                 f'than {getattr(inv.get(sw["old"]), "title", sw["old"])} ({sw["old_fit"]:.2f})'))
+        proposals.append(p)
+        swap_ids.add(id(p))
+        swapped_links[(sw["href"].strip(), " ".join(sw["anchor"].split()))] += 1
+
+    # STEP 3.9: MiniMax's verbatim anchors - Jev picks how many words they cover, the same check
+    # the phrase links got (term_linker.refine_anchors). A reworded anchor is MiniMax's own wording.
+    from_minimax = {id(p) for p in llm_proposals}
+    mm = [p for p in proposals if p.operation == Operation.INJECTION and id(p) in from_minimax
+          and inv.get(p.target_post_id) is not None]
+    if mm and term_linker.ANCHOR_CHECK:
+        try:
+            from jev_linker import JevClient, link_spans
+            node_of = {n.node_id: n for n in parsed.nodes}
+
+            def where(n, phrase):
+                i = n.text.find(phrase or "\x00")
+                return (i, i + len(phrase)) if i >= 0 else None
+
+            items, keep = [], []
+            for p in mm:
+                n = node_of.get(p.node_id)
+                at = where(n, p.new_anchor_text) if n is not None else None
+                if at is None:
+                    continue
+                others = [w for o in proposals if o is not p and o.node_id == p.node_id
+                          for w in [where(n, o.new_anchor_text)] if w]
+                items.append({"text": n.text, "start": at[0], "anchor": p.new_anchor_text,
+                              "page": inv.get(p.target_post_id), "blocked": link_spans(n) + others})
+                keep.append(p)
+            picks = term_linker.refine_anchors(JevClient(stats=jev_stats), items)
+            placed: Dict[str, List[Tuple[int, int]]] = {}
+            for p, (start, anchor) in zip(keep, picks):
+                span = (start, start + len(anchor))
+                if any(span[0] < b and a < span[1] for a, b in placed.get(p.node_id, [])):
+                    span = where(node_of[p.node_id], p.new_anchor_text)    # would overlap: keep MiniMax's words
+                else:
+                    p.new_anchor_text = anchor
+                placed.setdefault(p.node_id, []).append(span)
+        except Exception as exc:          # no answer: MiniMax's anchors stay as written
+            run_notes.append(f"Anchor span check skipped ({type(exc).__name__}).")
+
     # STEP 4: validate every proposal deterministically. validate_all now
     # takes the whole ParsedPost (not just a node_id -> LinkableNode dict) -
     # it needs the live DOM tag per node too, for the patchability checks
     # that catch a phrase spanning an inline tag boundary (<strong>/<em>)
     # before that ever reaches the patcher - see validator.py's
     # _check_anchor_is_patchable.
-    # Never edit an existing link that isn't one of this site's own pages.
+    # Never edit an existing link that isn't one of this site's own pages - and, in the web app,
+    # never any existing link at all: those are the editor's and stay exactly as published.
     kept = []
     for p in proposals:
-        if _touches_protected_link(p, site_domain):
+        if keep_links and p.operation in _EDITS_EXISTING and id(p) not in swap_ids:
+            pre_rejected.append((p, f"Would change an existing link ({p.operation.value}) - the editor's "
+                                    "links are kept exactly as published."))
+        elif _touches_protected_link(p, site_domain):
             pre_rejected.append((p, f"Would edit an external / non-internal link ({p.existing_href}) - "
                                     "external links are never modified."))
         else:
@@ -397,6 +489,11 @@ def refresh_internal_links(
             e.requires_review = True
             e.reason = (e.reason + " " if e.reason else "") + f"[Jev review: {d.reason}]"
 
+    # a repointed editor link always gets a human look - it changes what the editor chose
+    for e in accepted:
+        if e.operation == Operation.URL_REPLACE and e.reason.startswith("Editor link repointed"):
+            e.requires_review = True
+
     # STEP 5: patch only what was accepted
     new_html = apply_all(parsed, accepted) if accepted else original_html
 
@@ -408,7 +505,8 @@ def refresh_internal_links(
                            for e in accepted if e.new_href and e.operation in _ADDS_A_LINK
                            and _is_protected_href(e.new_href, site_domain))
     safety_ok, safety_notes = _run_safety_checks(original_html, new_html, expected_removals, site_domain,
-                                                 added_links=added_links)
+                                                 added_links=added_links, keep_all_links=keep_links,
+                                                 repointed=swapped_links)
 
     # Generated-content edits (GENERATED_REPLACE / GENERATED_INJECTION) are
     # never allowed to auto-publish, no matter what the caller passed for

@@ -170,9 +170,17 @@ class ClusterTest(unittest.TestCase):
                                trace or {}, self.order, tl.Crowding(self.nodes), blocked=set(), busy_nodes=set(),
                                opening="n0")
 
-    def test_spoke_links_hub_and_close_siblings(self):
+    def nocap(self):
+        """The test post is tiny (~60 words); a real one gets 1 cluster link per 50 words."""
+        old = cl.WORDS_PER_LINK
+        cl.WORDS_PER_LINK = 1
+        self.addCleanup(setattr, cl, "WORDS_PER_LINK", old)
+
+    def test_spoke_aims_for_every_subtopic_page(self):
+        self.nocap()
         jev = FakeJev({"Content refresh guide": 0.8, "How to refresh old posts": 0.9,
-                       "Content refresh checklist": 0.85, "Content decay explained": 0.3})
+                       "Content refresh checklist": 0.85, "Content decay explained": 0.3,
+                       "Keyword research basics": 0.3})
         # the hub's phrase was scored 0.45 in the term step - below TERM_KEEP, enough for a cluster page
         trace = {"n2": [{"term": "content refresh", "start": 2, "end": 17, "candidates": [1], "fit": {1: 0.45}}]}
         p = self.plan(jev, trace)
@@ -180,14 +188,49 @@ class ClusterTest(unittest.TestCase):
         self.assertEqual(got[1], ("hub", "term"), "hub linked on the phrase Jev already scored")
         self.assertEqual(got[2], ("spoke", "already linked"), "an existing link counts")
         self.assertEqual(got[3], ("spoke", "minimax"), "no phrase: Jev picks a paragraph for MiniMax")
-        self.assertNotIn(4, got, "a loosely related sibling is left out")
-        self.assertNotIn(5, got, "another subtopic is not the cluster")
-        self.assertEqual([(n, pg.id) for n, pg, _ in p.minimax], [("n3", 3)], "the checklist paragraph")
+        self.assertIn(4, got, "a loosely related page of the SAME subtopic is still aimed for")
+        self.assertNotIn(5, got, "another subtopic, not closely related: left out")
         self.assertEqual([(t.node_id, t.anchor, t.page.id) for t in p.term_links], [("n2", "content refresh", 1)])
 
+    def test_closely_related_broad_topic_page_is_aimed_for(self):
+        self.nocap()
+        jev = FakeJev({"Keyword research basics": 0.75, "Content decay explained": 0.3})
+        p = self.plan(jev)
+        got = {t.page.id: t.kind for t in p.targets}
+        self.assertEqual(got.get(5), "broad")
+        order = [t.page.id for t in p.targets]
+        self.assertEqual(order[-1], 5, "after every subtopic page")
+
+    def test_huge_cluster_is_capped_closest_first(self):
+        # default cap: this ~60-word post gets the minimum of 3 cluster links
+        jev = FakeJev({"Content refresh guide": 0.8, "How to refresh old posts": 0.5,
+                       "Content refresh checklist": 0.85, "Content decay explained": 0.3})
+        p = self.plan(jev)
+        self.assertEqual([t.page.id for t in p.targets], [1, 2, 3],
+                         "the hub, the page already linked, then the closest")
+        why = {r["page"].id: r["why"] for r in p.rated}
+        self.assertIn("beyond the 3 cluster links", why[4])
+
+    def test_several_cluster_pages_may_share_a_paragraph(self):
+        self.nocap()
+        self.nodes = self.nodes[:3] + [node("n3", "Use a checklist so every refreshed post gets the same steps, "
+                                                  "and watch for content decay as pages age.")]
+        jev = FakeJev({"Content refresh guide": 0.8, "Content refresh checklist": 0.85,
+                       "Content decay explained": 0.7, "Keyword research basics": 0.2})
+        saved = cl._pick_paragraphs
+        cl._pick_paragraphs = lambda jev, st, targets, options: {t.page.id: "n3" for t in targets}
+        try:
+            p = self.plan(jev)
+        finally:
+            cl._pick_paragraphs = saved
+        in_n3 = sorted(pg.id for n, pg, _ in p.minimax if n == "n3")
+        self.assertEqual(in_n3, [1, 3, 4], "every page Jev placed there goes to MiniMax together")
+
     def test_hub_links_its_spokes_and_not_itself(self):
+        self.nocap()
         jev = FakeJev({"How to refresh old posts": 0.9, "Content refresh checklist": 0.85,
-                       "Content decay explained": 0.7, "Updating your blog: a case study": 0.65})
+                       "Content decay explained": 0.7, "Updating your blog: a case study": 0.65,
+                       "Keyword research basics": 0.2})
         p = self.plan(jev, post_id=1)
         kinds = {t.page.id: t.kind for t in p.targets}
         self.assertNotIn(1, kinds)
@@ -235,7 +278,8 @@ class ClusterPipelineTest(unittest.TestCase):
              "roles": ["howto", "intro", "list"]}
         seen = {}
 
-        def stub(items, all_nodes_in_order=None, return_debug=False, must_link=None):
+        def stub(items, all_nodes_in_order=None, return_debug=False, must_link=None, reserved=None, **kw):
+            seen["reword_first"] = set(kw.get("reword_first") or ())
             seen["must"] = set(must_link or ())
             out = []
             for n, c in items:       # one paragraph has words to link, the other needs a rewording
@@ -251,26 +295,30 @@ class ClusterPipelineTest(unittest.TestCase):
                                             target_post_id=c[0].target_post_id, reason="stub"))
             return out
         from inventory import Inventory
-        saved = (tg.ON, tg.load, cl._rate, cl._pick_paragraph, pipeline.propose_edits_for_nodes_batch)
+        saved = (tg.ON, tg.load, cl._rate, cl._pick_paragraphs, pipeline.propose_edits_for_nodes_batch)
         try:
             tg.ON = True
             tg.load = lambda inv, url, jev=None, say=print, **k: tg.SiteTopics(m, inv)
             cl._rate = lambda jev, state, pids, inv: {1: 0.8, 3: 0.9}
             nodes_seen = {}
 
-            def pick(jev, state, t, options):     # a stand-in for Jev's paragraph Choice
+            def pick(jev, state, targets, options):     # a stand-in for Jev's paragraph Choices
                 nodes_seen.setdefault("opts", []).append([n.node_id for n in options])
-                return options[-1].node_id if options else None
-            cl._pick_paragraph = pick
+                # the hub fits the "lost the most clicks" paragraph, the checklist the "same steps" one
+                by = {n.node_id: n.text for n in options}
+                want = {1: "lost the most clicks", 3: "same steps"}
+                return {t.page.id: nid for t in targets for nid, txt in by.items() if want[t.page.id] in txt}
+            cl._pick_paragraphs = pick
             pipeline.propose_edits_for_nodes_batch = stub
             inv = Inventory("cluster-e2e.test", path=os.path.join(TMP, "cluster-e2e.json"))
             res = pipeline.refresh_internal_links(10, WP(), dry_run=True, inventory=inv)
         finally:
-            tg.ON, tg.load, cl._rate, cl._pick_paragraph, pipeline.propose_edits_for_nodes_batch = saved
+            tg.ON, tg.load, cl._rate, cl._pick_paragraphs, pipeline.propose_edits_for_nodes_batch = saved
         targets = {t["url"]: (t["kind"], t["status"]) for t in res.jev_stats.cluster_targets}
         self.assertEqual(targets, {f"{B}/p1/": ("hub", "minimax"), f"{B}/p3/": ("spoke", "minimax")})
         self.assertEqual(len(seen["must"]), 2, "MiniMax was told to link both paragraphs")
-        self.assertEqual(nodes_seen["opts"][1], nodes_seen["opts"][0][:-1], "the 2nd page can't take the 1st's paragraph")
+        self.assertEqual(seen["reword_first"], seen["must"], "no phrase names them: rewording comes first")
+        self.assertEqual(len(nodes_seen["opts"]), 1, "both pages placed in one Jev request")
         reworded = [e for e in res.applied_edits if e.operation.value == "GENERATED_INJECTION"]
         self.assertEqual(len(reworded), 1)
         self.assertTrue(reworded[0].requires_review, "a rewording always needs review")
@@ -287,6 +335,15 @@ class MustLinkPromptTest(unittest.TestCase):
         self.assertEqual(prompt.count("MUST LINK"), 1)
         self.assertIn("target_post_id=3", prompt.split("--- NODE n1 ---")[1].split("--- NODE n2 ---")[0])
         self.assertNotIn("MUST LINK", build_batch_user_prompt([(n1, c)]), "unchanged without it")
+
+    def test_several_pages_and_reserved_words(self):
+        n1 = node("n1", "Refreshing old posts keeps them ranking as content decays.")
+        c = [Candidate(target_post_id=3, title="Content refresh checklist", url=f"{B}/p3/"),
+             Candidate(target_post_id=4, title="Content decay explained", url=f"{B}/p4/")]
+        prompt = build_batch_user_prompt([(n1, c)], must_link={"n1"}, reserved={"n1": ["old posts"]})
+        self.assertIn("EACH of target_post_id=3, 4", prompt)
+        self.assertIn('RESERVED', prompt)
+        self.assertIn('"old posts"', prompt)
 
 
 if __name__ == "__main__":

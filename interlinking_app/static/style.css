@@ -194,6 +194,8 @@ button { font: inherit; cursor: pointer; border-radius: var(--radius-field); }
 .sw { display: inline-block; width: 14px; height: 14px; border-radius: 3px; vertical-align: -2px; }
 .sw-cluster { background: var(--cl); box-shadow: inset 0 -3px 0 var(--blue); }
 .sw-para { background: var(--mark); }
+.sw-editor { background: transparent; box-shadow: inset 0 -2px 0 #8793A6; }
+.sw-repoint { background: #FDF0D5; box-shadow: inset 0 -2px 0 #C98A12; }
 .sync { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; color: var(--ink-soft); cursor: pointer; margin-left: auto; }
 .sync input { accent-color: var(--blue); width: 16px; height: 16px; }
 
@@ -267,6 +269,7 @@ button { font: inherit; cursor: pointer; border-radius: var(--radius-field); }
 .edit-anchor { font-weight: 600; padding: 1px 5px; border-radius: 3px; }
 .edit-anchor.is-para { background: var(--mark); color: var(--mark-ink); }
 .edit-anchor.is-cluster { background: var(--cl); color: var(--cl-ink); box-shadow: inset 0 -2px 0 var(--blue); }
+.edit-anchor.is-repoint { background: #FDF0D5; color: #7A4B00; box-shadow: inset 0 -2px 0 #C98A12; }
 .edit-to { color: var(--ink-soft); font-size: 14px; }
 .edit-to a { color: var(--blue); }
 .edit-how { color: var(--ink-soft); font-size: 13px; margin-top: 2px; }

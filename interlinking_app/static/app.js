@@ -243,9 +243,11 @@
       $("before-frame").srcdoc = frameDoc(job.before_html);
       $("before-frame").hidden = false;
       const n = (job.original_links || []).length;
-      $("before-sub").textContent = n
-        ? `The article with its ${n} internal link${n === 1 ? "" : "s"} removed`
-        : "The article (it had no internal links to remove)";
+      $("before-sub").textContent = job.editor_links_kept
+        ? (n ? `The article as published, with the editor's ${n} internal link${n === 1 ? "" : "s"} (grey underline)`
+             : "The article as published (it has no internal links yet)")
+        : (n ? `The article with its ${n} internal link${n === 1 ? "" : "s"} removed`
+             : "The article (it had no internal links to remove)");
     }
     if (job.map_before && !state.drawnBefore) {
       state.drawnBefore = true;
@@ -414,9 +416,10 @@
     const hub = pages.find((p) => p.kind === "hub");
     const linked = pages.filter((p) => p.state === "linked").length;
     $("cluster-sub").textContent =
-      (cl.role === "hub" ? "Your post is the hub of this cluster, so it links out to the closest spokes. "
+      (cl.role === "hub" ? "Your post is the hub of this cluster, so it links out to every page of its subtopic. "
         : hub ? `Your post is a spoke; the hub is "${hub.title}". ` : "Your post is a spoke; the cluster has no intro page. ") +
-      `${pages.length} other page${pages.length === 1 ? "" : "s"} in the cluster, ${linked} now linked.`;
+      `Aimed for: every page of the subtopic, then closely related pages of the broad topic. ` +
+      `${pages.length} page${pages.length === 1 ? "" : "s"} listed, ${linked} now linked.`;
     const main = pages.filter((p) => p.state !== "skipped");
     const rest = pages.filter((p) => p.state === "skipped");
     const fill = (ul, list) => {
@@ -426,6 +429,7 @@
         const top = el("div", "c-top");
         top.append(el("span", "c-state", { linked: "Linked", missed: "Not linked", skipped: "Skipped" }[p.state]));
         if (p.kind === "hub") top.append(el("span", "tag tag-hub", "hub"));
+        if (p.kind === "broad") top.append(el("span", "tag tag-type", "other subtopic"));
         const a = el("a", "c-title", p.title || p.url);
         a.href = p.url; a.target = "_blank"; a.rel = "noopener";
         top.append(a, el("span", "c-fit", `related ${Math.round((p.fit || 0) * 100)}%`));
@@ -491,14 +495,21 @@
     f.classList.add("reveal");
     const s = job.summary || {};
     $("after-sub").textContent = `${s.cluster_links} cluster link${s.cluster_links === 1 ? "" : "s"} (blue) and ` +
-      `${s.paragraph_links} paragraph match${s.paragraph_links === 1 ? "" : "es"} (green)`;
+      `${s.paragraph_links} paragraph match${s.paragraph_links === 1 ? "" : "es"} (green) added` +
+      (job.editor_links_kept && s.original_links
+        ? `, the editor's ${s.original_links - (s.editor_repointed || 0)} kept (grey)` +
+          (s.editor_repointed ? `, ${s.editor_repointed} repointed (amber)` : "")
+        : "");
     $("copy").hidden = false;
     $("scroll-cue").hidden = false;
     renderSummary(job);
     if ((job.notes || []).length) $("summary").append(el("p", "run-note", job.notes.join(" ")));
     const edits = job.edits || [];
     renderEdits($("edits-cluster"), $("edits-cluster-summary"), "Cluster links", edits.filter((e) => e.route === "cluster"));
-    renderEdits($("edits-para"), $("edits-para-summary"), "Paragraph matches", edits.filter((e) => e.route !== "cluster"));
+    renderEdits($("edits-para"), $("edits-para-summary"), "Paragraph matches", edits.filter((e) => e.route === "paragraph"));
+    const rep = edits.filter((e) => e.route === "repointed");
+    $("edits-repoint-group").hidden = !rep.length;
+    renderEdits($("edits-repoint"), $("edits-repoint-summary"), "Editor links repointed", rep);
     $("results").hidden = false;
   }
 
@@ -516,7 +527,9 @@
     box.append(stat(s.cluster_links, "cluster links", "cl"), stat(s.paragraph_links, "paragraph matches", "pm"));
     if (review) box.append(stat(review, "reworded links to review", "review"));
     box.append(
-      stat(`${s.same_pages_relinked} of ${s.original_pages}`, "pages the original post linked, linked again"),
+      job.editor_links_kept
+        ? stat(s.original_links || 0, "editor's links kept as published")
+        : stat(`${s.same_pages_relinked} of ${s.original_pages}`, "pages the original post linked, linked again"),
       stat((job.inventory_size || 0).toLocaleString(), "pages on the site considered"),
       stat(s.mock ? "demo" : `$${Number(s.jev_cost).toFixed(3)}`, s.mock ? "no charge" : "Jev cost"),
       stat(`${s.seconds}s`, "time taken"),
@@ -537,8 +550,8 @@
       li.tabIndex = 0;
       li.addEventListener("click", (ev) => { if (ev.target.tagName !== "A") revealLink(e); });
       li.addEventListener("keydown", (ev) => { if (ev.key === "Enter") revealLink(e); });
-      li.append(el("span", "edit-anchor " + (e.route === "cluster" ? "is-cluster" : "is-para"), e.anchor));
-      if (e.needs_review) li.append(el("span", "tag tag-review", "reworded, review"));
+      li.append(el("span", "edit-anchor " + ({ cluster: "is-cluster", repointed: "is-repoint" }[e.route] || "is-para"), e.anchor));
+      if (e.needs_review) li.append(el("span", "tag tag-review", e.route === "repointed" ? "review" : "reworded, review"));
       if (e.page_type && e.page_type !== "blog") li.append(el("span", "tag tag-type", e.page_type.replace("_", " ")));
       const to = el("div", "edit-to");
       to.append("links to ");
@@ -546,6 +559,12 @@
       link.href = e.url; link.target = "_blank"; link.rel = "noopener";
       to.append(link);
       if (e.was) to.append(` (was the plain text "${e.was}")`);
+      if (e.was_url) {
+        to.append(" (the editor linked ");
+        const w = el("a", "", e.was_url);
+        w.href = e.was_url; w.target = "_blank"; w.rel = "noopener";
+        to.append(w, ")");
+      }
       li.append(to, el("div", "edit-how", e.how || ""));
       ol.append(li);
     }

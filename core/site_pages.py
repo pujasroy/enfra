@@ -79,8 +79,10 @@ def _editorial(a) -> bool:
     return is_linkable(node) and not button_like and not cta_anchor
 
 
-def strip_internal_links(html: str, base_url: str, linkable: Dict[str, str]) -> Tuple[str, List[Dict]]:
-    """Unwrap every <a> pointing at a linkable page; return (stripped html, gold links in order)."""
+def strip_internal_links(html: str, base_url: str, linkable: Dict[str, str],
+                         unwrap: bool = True) -> Tuple[str, List[Dict]]:
+    """Unwrap every <a> pointing at a linkable page; return (stripped html, gold links in order).
+    unwrap=False: the editor's links stay in the html (the web app keeps them); they are only listed."""
     soup = BeautifulSoup(html, "html.parser")
     # scripts never belong in a test page; the site's own <style> blocks stay -
     # they draw the post's CTA boxes and callouts (reports render each post in
@@ -99,9 +101,10 @@ def strip_internal_links(html: str, base_url: str, linkable: Dict[str, str]) -> 
         gold.append({"anchor_text": a.get_text(" ", strip=True), "href": a["href"], "resolved_url": target,
                      # the paragraph the link sat in - so scoring knows WHERE it was, not just its words
                      "context": re.sub(r"\s+", " ", block.get_text(" ", strip=True))[:400] if block else ""})
-        for inner in a.find_all(LINK_STYLE_TAGS):
-            inner.unwrap()
-        a.unwrap()
+        if unwrap:
+            for inner in a.find_all(LINK_STYLE_TAGS):
+                inner.unwrap()
+            a.unwrap()
     return str(soup), gold
 
 

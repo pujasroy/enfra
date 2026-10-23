@@ -15,7 +15,7 @@ TWO ROUTES
        With TOPIC_PIPELINE=1, topic_engine.topic_order then moves a subtopic's
        first plain mention to its introduction page.
   C  CLUSTER LINKS (TOPIC_PIPELINE=1) - cluster_linker.py
-       the post's own hub and closest spokes: linked on a phrase Jev already scored,
+       every page of the post's subtopic + closely related broad-topic pages: on a phrase Jev already scored,
        or in a paragraph Jev picks, where MiniMax must link (rewording <=6 words).
   B  FALLBACK (paragraphs no term covered, and any paragraph with a dead link)
        Stage 1  per SECTION (each H2 starts one; before the first H2 = the intro):
@@ -28,7 +28,7 @@ TWO ROUTES
        Stage 3  per PARAGRAPH: one Noul per finalist (yes/no relevance) + one Choice
                 over finalists + "none" -> the pick.
        A fallback link needs relevance >= FALLBACK_MIN and may use at most
-       FALLBACK_SHARE of the link ceiling. MiniMax later writes its anchor.
+       the anti-spam ceiling. MiniMax later writes its anchor.
 
 JEV'S THREE ANSWER TYPES (core/jev_client.py)
   Choice  pick one option, with a probability per option
@@ -64,7 +64,8 @@ Settings (env vars):
   JEV_QUIET                 0                   1 = no progress lines
   JEV_FALLBACK              1                   0 = term links only, no Stage 1-3 / MiniMax fallback
   FALLBACK_MIN              0.85                Stage 3 relevance a fallback page needs
-  FALLBACK_SHARE            0.30                at most this share of the link ceiling from fallback
+  FALLBACK_SHARE            (unused)            used to cap fallback links; now every paragraph Jev is
+                                                very sure about is linked, up to the anti-spam ceiling
   FALLBACK_CUE_DROP         0.15                a pointer-phrase paragraph with no phrase link: this much lower
                                                 bar, first in line, and MiniMax must link the reference
   JEV_LINK_HEADINGS         0                   1 = H3-H6 headings may get term links too
@@ -118,6 +119,11 @@ FALLBACK_SHARE = _env_f("FALLBACK_SHARE", "0.30")
 CUE_FALLBACK_DROP = _env_f("FALLBACK_CUE_DROP", "0.15")   # "check out our guide on..." paragraphs need this much less
 LINK_HEADINGS = os.environ.get("JEV_LINK_HEADINGS", "0") == "1"
 DELTA_KEEP = _env_f("JEV_DELTA_KEEP", "0.50")
+# the editor's links: Jev re-checks each one; it moves to another page only when that page is
+# clearly the better destination for the editor's own words (review_editor_links)
+EDITOR_REVIEW = os.environ.get("EDITOR_REVIEW", "1") == "1"
+EDITOR_SWAP_MIN = _env_f("EDITOR_SWAP_MIN", "0.75")       # fit the better page needs
+EDITOR_SWAP_MARGIN = _env_f("EDITOR_SWAP_MARGIN", "0.20") # ...and this much above the editor's page
 # Stage 1 runs for any site above this many pages. Below it, every section's
 # shortlist is simply the whole inventory. (It used to be skipped up to 254
 # pages, so on a 194-page site every paragraph's Stage 2 read all 194 titles:
@@ -165,6 +171,9 @@ class NodeDecision:
     source: str = "fallback"            # "term" (term-first) or "fallback" (Stages 1-3)
     term_links: list = field(default_factory=list)   # term_linker.TermLink, verbatim anchors
     cue: bool = False                   # the paragraph points the reader at a page ("check out our guide on...")
+    # cluster pages MiniMax must link in this paragraph (cluster_linker; several may share one,
+    # next to the term links above)
+    cluster_pages: list = field(default_factory=list)
 
 
 # ==========================================================================
@@ -474,6 +483,118 @@ def assign_targets(decisions: Dict[str, NodeDecision], inv: Inventory,
 # ==========================================================================
 # Entry point
 # ==========================================================================
+def review_editor_links(jev, parsed, inv: Inventory, index, st, post_id: int, post_title: str,
+                        blocked: Set[int], in_post: Dict[int, int], by_url: Dict[str, int], base: str,
+                        sections, sec_of, stats, say=print) -> List[Dict]:
+    """
+    Every link the editor placed to a page of the site: is there now a clearly better page for
+    those exact words? Candidates: pages whose title / terms match the anchor (term index) and the
+    pages of the post's own subtopic (published since, maybe). Jev answers the same questions as
+    for any phrase link (term_linker.judge_paragraph: a Choice + one yes/no fit per page).
+    The link moves only when the best other page fits >= EDITOR_SWAP_MIN, beats the editor's page
+    by EDITOR_SWAP_MARGIN, and Jev's Choice picked it too. Otherwise it stays as published.
+    Returns [{"node_id", "anchor", "href", "old", "new", "old_fit", "new_fit"}].
+    """
+    from urllib.parse import urljoin as _urljoin
+    from topic_engine import norm_url as _norm
+    cluster: List[int] = []
+    if st is not None:
+        for sub_i in st.subs_of.get(post_id, []):
+            cluster += [p for p in st.pages_in.get(sub_i, []) if p not in cluster]
+    jobs = []
+    for n in parsed.nodes:
+        if not is_linkable(n, LINK_HEADINGS):
+            continue
+        for l in getattr(n, "existing_links", []) or []:
+            old = by_url.get(_norm(_urljoin(base, (l.href or "").strip())))
+            text = n.text or ""
+            start = text.find(l.anchor_text or "\x00")
+            if old is None or old in blocked or start < 0 or not (l.anchor_text or "").strip():
+                continue
+            key = term_linker.norm_tokens(term_linker.WORD_RE.findall(l.anchor_text))
+            alts: List[int] = []
+            for k in [key, term_linker.bag_key(key)] + [tuple(g) for g in term_linker._ngrams(list(key))]:
+                for pid in index.terms.get(k, []) + index.bags.get(k, []):
+                    if pid not in alts:
+                        alts.append(pid)
+            alts += [p for p in cluster if p not in alts]
+            alts = [p for p in alts if p != old and p not in blocked and not in_post.get(p)]
+            alts = alts[:term_linker.MAX_CANDIDATES - 1]
+            if alts:
+                jobs.append((n, l, start, old, alts, key))
+    if not jobs:
+        return []
+
+    def judge(job):
+        n, l, start, old, alts, key = job
+        sp = term_linker.Span(n.node_id, start, start + len(l.anchor_text), l.anchor_text, key, [old] + alts)
+        state = {"article_title": post_title, "paragraph": n.text,
+                 "surrounding_text": _context(n, sections[sec_of[n.node_id]]["nodes"])}
+        trace: List[Dict] = []
+        term_linker.judge_paragraph(jev, state, [sp], inv, trace)
+        return job, (trace[0] if trace else {})
+
+    with ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:
+        judged = list(pool.map(judge, jobs))
+    swaps, taken = [], set()
+    for (n, l, start, old, alts, key), tr in judged:
+        fit = tr.get("fit") or {}
+        old_fit = fit.get(old, 0.0)
+        best = max((p for p in alts if p not in taken), key=lambda p: fit.get(p, 0.0), default=None)
+        if best is None:
+            continue
+        new_fit = fit.get(best, 0.0)
+        if new_fit >= EDITOR_SWAP_MIN and new_fit - old_fit >= EDITOR_SWAP_MARGIN and tr.get("choice") == f"p{best}":
+            taken.add(best)
+            swaps.append({"node_id": n.node_id, "anchor": l.anchor_text, "href": l.href, "old": old, "new": best,
+                          "old_fit": round(old_fit, 3), "new_fit": round(new_fit, 3)})
+    stats.editor_links = (len(jobs), len(swaps))
+    say(f"editor links: Jev reviewed {len(jobs)}, repointed {len(swaps)} to a clearly better page")
+    return swaps
+
+
+def link_spans(node) -> List[Tuple[int, int]]:
+    """Where the paragraph's existing links sit."""
+    out, text = [], node.text or ""
+    for l in getattr(node, "existing_links", []) or []:
+        i = text.find(l.anchor_text or "\x00")
+        if i >= 0 and l.anchor_text:
+            out.append((i, i + len(l.anchor_text)))
+    return out
+
+
+def refine_spans(jev, decisions: Dict[str, "NodeDecision"], nodes, stats, say=print) -> None:
+    """Jev picks how many words each phrase link covers (term_linker.refine_anchors). An exact page
+    title is the anchor as written; everything else may grow or shrink by a few words."""
+    by_id = {n.node_id: n for n in nodes}
+    links = [t for d in decisions.values() for t in d.term_links if t.kind != "title"]
+    if not links or not term_linker.ANCHOR_CHECK:
+        return
+    items = []
+    for t in links:
+        n = by_id[t.node_id]
+        others = [(o.start, o.start + len(o.anchor)) for o in decisions[t.node_id].term_links if o is not t]
+        items.append({"text": n.text, "start": t.start, "anchor": t.anchor, "page": t.page,
+                      "blocked": link_spans(n) + others})
+    try:
+        picks = term_linker.refine_anchors(jev, items)
+    except Exception as exc:                 # no answer: the anchors stay as matched
+        say(f"anchor spans: Jev check failed ({type(exc).__name__}) - anchors kept as matched")
+        return
+    changed = 0
+    for t, (start, anchor) in zip(links, picks):
+        if anchor == t.anchor:
+            continue
+        end = start + len(anchor)
+        clash = any(o is not t and start < o.start + len(o.anchor) and o.start < end
+                    for o in decisions[t.node_id].term_links)
+        if not clash:                        # two links in one paragraph never grow into each other
+            t.start, t.anchor = start, anchor
+            changed += 1
+    stats.anchor_spans = (len(links), changed)
+    say(f"anchor spans: Jev checked {len(links)} anchors, widened / narrowed {changed}")
+
+
 def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
                    force_node_ids: Iterable[str] = (), jev: Optional[JevClient] = None,
                    site_anchors: Optional[Dict] = None, settings=None,
@@ -485,8 +606,8 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
          judges term -> page, best links across the post within a budget.
          These become deterministic INJECTION edits.
       2. Fallback (Stages 1-3): paragraphs no term link covered, only kept
-         when Jev is very sure (FALLBACK_MIN) and within FALLBACK_SHARE of
-         the budget - these go to MiniMax for an anchor. Paragraphs with a
+         when Jev is very sure (FALLBACK_MIN), up to the anti-spam ceiling
+         - these go to MiniMax for an anchor. Paragraphs with a
          dead link (force_node_ids) always go through it, for a repair page.
 
     Raises if Jev itself fails - pipeline.py then changes nothing.
@@ -511,6 +632,17 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
         lang = page_types.locale(self_page.url)
         blocked |= {pid for pid, p in inv.pages.items() if page_types.locale(p.url) != lang}
     com_max = settings.commercial_max
+    # pages the post already links (the editor's links stay): never linked a second time
+    from urllib.parse import urljoin as _urljoin
+    from topic_engine import norm_url as _norm
+    _by_url = {_norm(p.url): pid for pid, p in inv.pages.items()}
+    _base = self_page.url if self_page is not None else ""
+    in_post: Dict[int, int] = {}
+    for n in parsed.nodes:
+        for l in getattr(n, "existing_links", []) or []:
+            pid = _by_url.get(_norm(_urljoin(_base, (l.href or "").strip())))
+            if pid is not None:
+                in_post[pid] = in_post.get(pid, 0) + 1
 
     sections = build_sections(parsed.nodes)
     sec_of = {n.node_id: si for si, sec in enumerate(sections) for n in sec["nodes"]}
@@ -578,10 +710,24 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
                     n_intro = sum(1 for r in st.role.values() if r == "intro")
                     stats.topic_note = (f"map {st.map['host']} ({len(st.broad)} broad topics, {len(st.topics)} subtopics, "
                                         f"{n_intro} introduction pages)")
+            # the editor's links: kept, unless Jev finds a clearly better page for the same words
+            swaps = []
+            if EDITOR_REVIEW:
+                try:
+                    swaps = review_editor_links(jev, parsed, inv, index, st, post_id, post_title, blocked, in_post,
+                                                _by_url, _base, sections, sec_of, stats, say)
+                except Exception as exc:              # no answer: every editor link stays as published
+                    say(f"editor links: review skipped ({type(exc).__name__}: {str(exc)[:120]})")
+            stats.editor_swaps = swaps
+            for sw in swaps:
+                in_post[sw["old"]] = in_post.get(sw["old"], 1) - 1
+                if in_post[sw["old"]] <= 0:
+                    in_post.pop(sw["old"])
+                in_post[sw["new"]] = in_post.get(sw["new"], 0) + 1
             crowd = term_linker.Crowding(parsed.nodes)
             opening, intro = term_linker.post_layout([n for n in parsed.nodes if is_linkable(n, LINK_HEADINGS)
                                                       or n.tag_name in HEADING_TAGS])
-            chosen = term_linker.select_links(found, order, budget, links_per_page=LINKS_PER_PAGE,
+            chosen = term_linker.select_links(found, order, budget, used_pages=in_post, links_per_page=LINKS_PER_PAGE,
                                               crowd=crowd, commercial_max=com_max, opening=opening, intro=intro,
                                               layout=term_linker.block_layout(parsed.nodes))
             placed = {t.page.id for t in chosen}
@@ -599,7 +745,7 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
                             for o in chosen)
                 if longer != t.anchor and not clash:
                     t.anchor = longer
-            used: Dict[int, int] = {}
+            used: Dict[int, int] = dict(in_post)
             for t in chosen:
                 used[t.page.id] = used.get(t.page.id, 0) + 1
                 d = decisions.get(t.node_id)
@@ -618,7 +764,8 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
                 try:
                     plan = cluster_linker.plan_cluster(
                         jev, st, inv, post_id, post_title, parsed.nodes, linkable, chosen, stats.term_trace,
-                        order, crowd, blocked, busy_nodes=set(decisions), opening=opening)
+                        order, crowd, blocked, busy_nodes=set(decisions), opening=opening,
+                        swapped={sw["old"]: sw["new"] for sw in swaps})
                 except Exception as exc:          # the rest of the refresh still runs
                     stats.cluster_note = f"cluster step failed ({type(exc).__name__}: {str(exc)[:120]})"
                     say(stats.cluster_note)
@@ -634,9 +781,12 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
                     d.term_links.append(t)
                 for nid, page, fit in plan.minimax:
                     used[page.id] = used.get(page.id, 0) + 1
-                    decisions[nid] = NodeDecision(
-                        nid, page, [page], fit, False, f"cluster: {page.title} (fit {fit:.2f}) - MiniMax writes the anchor",
-                        {page.id: fit}, page.id, [page.id], sec_of[nid], "cluster")
+                    d = decisions.get(nid)
+                    if d is None:
+                        d = decisions[nid] = NodeDecision(
+                            nid, page, [page], fit, False, f"cluster: {page.title} (fit {fit:.2f}) - MiniMax writes the anchor",
+                            {page.id: fit}, page.id, [page.id], sec_of[nid], "cluster")
+                    d.cluster_pages.append(page)
                 stats.cluster_links = len(plan.term_links) + len(plan.minimax)
                 stats.cluster_note = plan.note
                 stats.cluster_targets = [{"url": t.page.url, "title": t.page.title, "kind": t.kind,
@@ -648,14 +798,16 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
                 stats.cluster_role = "hub" if st.role.get(post_id) == "intro" else "spoke"
                 say(f"cluster: {plan.note}")
 
+            # ---------------- 1c. how many words each phrase link covers: Jev picks the span
+            refine_spans(jev, decisions, parsed.nodes, stats, say)
+
             # ---------------- 2. fallback (Stages 1-3)
-            room = budget - len(chosen) - stats.cluster_links
+            room = budget - len(chosen)          # cluster links don't count toward the ceiling
             meaning = st is not None and topic_engine.MEANING
             fb_share, fb_min = (topic_engine.MEANING_SHARE, topic_engine.MEANING_MIN) if meaning \
                 else (FALLBACK_SHARE, FALLBACK_MIN)
-            fb_cap = int(budget * fb_share) if FALLBACK else 0
             fb_nodes = [n for n in parsed.nodes if n.node_id in force]
-            if FALLBACK and room > 0 and fb_cap > 0:
+            if FALLBACK and room > 0:
                 fb_nodes += [n for n in linkable if n.node_id not in decisions and n.node_id not in force]
             fb: Dict[str, NodeDecision] = {}
             if fb_nodes and meaning:
@@ -721,15 +873,15 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
                                  and (not d.requires_review or nid in cue_ids)
                                  and d.relevance.get(d.target.id, 0) >= fb_min - (CUE_FALLBACK_DROP if nid in cue_ids else 0)),
                                 key=lambda d: (d.node_id not in cue_ids, -d.relevance[d.target.id]))
-                # crowded spot -> skip it and take the next strong paragraph instead
-                take = max(0, min(room, fb_cap))
+                # every paragraph Jev is very sure about is linked (up to the anti-spam ceiling);
+                # a crowded paragraph still gets its link - there is no other place for it
+                take = max(0, room)
                 n_com = sum(1 for t in chosen if t.page.page_type in page_types.COMMERCIAL)
                 for d in strong:
                     if take <= 0:
                         break
                     if not crowd.fits(d.node_id):
-                        stats.crowd_dropped += 1
-                        continue
+                        stats.crowd_stacked = getattr(stats, "crowd_stacked", 0) + 1
                     if com_max is not None:            # only when a client set a cap (none by default)
                         if d.target.page_type in page_types.COMMERCIAL:
                             if n_com >= com_max:

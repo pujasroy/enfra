@@ -35,7 +35,10 @@ MAX_ANCHOR_WORDS = 14     # a page's full title quoted in the text may be long (
 # At most this many new/changed links per paragraph. Was 1; real editors
 # sometimes link two terms in one paragraph, so the default is now 2.
 # Override with MAX_LINKS_PER_NODE (term_linker.py reads the same setting).
-MAX_LINKS_PER_NODE = int(__import__("os").environ.get("MAX_LINKS_PER_NODE", "2"))
+# Now 0 = no cap: a link Jev passed is never dropped for sharing a paragraph (term_linker moves
+# it to a calmer mention when there is one; otherwise it stacks). VALIDATOR_LINKS_PER_NODE=n
+# brings a hard cap back.
+MAX_LINKS_PER_NODE = int(__import__("os").environ.get("VALIDATOR_LINKS_PER_NODE", "0"))
 
 # --- Cross-node dedup cap ---------------------------------------------------
 # This is the fix for the "lost context" concern: no matter how the LLM
@@ -385,7 +388,7 @@ def validate_all(
             rejected.append((p, f"Unknown node_id {p.node_id}"))
             continue
 
-        if links_used_per_node.get(p.node_id, 0) >= MAX_LINKS_PER_NODE:
+        if MAX_LINKS_PER_NODE > 0 and links_used_per_node.get(p.node_id, 0) >= MAX_LINKS_PER_NODE:
             rejected.append((p, "Per-node link cap exceeded"))
             continue
 

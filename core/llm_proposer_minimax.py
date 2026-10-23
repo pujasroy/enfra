@@ -59,7 +59,7 @@ _MAX_RATE_LIMIT_ATTEMPTS = 3
 _RATE_LIMIT_RETRY_SECONDS = 20
 CACHE_PATH = data_dir.path("llm_proposal_cache.json")
 # Bump when the prompt changes, so answers to an older prompt aren't reused from the cache.
-_PROMPT_VERSION = "anchor-style-v2-rewording"
+_PROMPT_VERSION = "anchor-style-v4-reword-first"
 
 
 # ==========================================================================
@@ -105,8 +105,10 @@ as any other stale link worth fixing with STRING_REPLACE/URL_REPLACE/
 URL_STRING_REPLACE - don't assume an existing link is still a good fit
 just because it's already there.
 
-For each node, you may propose AT MOST ONE link edit, chosen from these six
-operations: URL_REPLACE, STRING_REPLACE, URL_STRING_REPLACE, INJECTION,
+For each node, you may propose AT MOST ONE link edit - except a node whose
+MUST LINK line names several pages: there, one edit PER PAGE named (each on
+different words; never overlapping each other or the RESERVED words). Edits
+are chosen from these six operations: URL_REPLACE, STRING_REPLACE, URL_STRING_REPLACE, INJECTION,
 GENERATED_REPLACE, GENERATED_INJECTION.
 
 The first four are VERBATIM operations: the anchor text must already exist,
@@ -126,7 +128,8 @@ a relevant candidate, propose nothing for that node, exactly as you would
 today.
 
 STRONGLY PREFER a verbatim operation whenever any existing phrase in the
-node's text can reasonably serve as the anchor. Only use a GENERATED
+node's text can reasonably serve as the anchor - EXCEPT on a node marked
+REWORD FIRST (below), where rewording is the preferred operation. Only use a GENERATED
 operation when you have checked and no existing phrase works AS WRITTEN,
 but a real, related phrase in the node's text is still there to build
 from.
@@ -236,21 +239,47 @@ MUST_LINK_NOTE = ("MUST LINK: this paragraph was picked as the place to link tar
                   "says \"check out our guide on X\" or \"the full walkthrough: X\", link X. Otherwise: INJECTION on 1-4 existing words that name "
                   "what the page covers; if no words name it, GENERATED_INJECTION rewording at most 6 existing "
                   "words into an anchor that does. Propose nothing only if any link here would read wrong.")
+MUST_LINK_MANY = ("MUST LINK: this paragraph was picked as the place to link EACH of target_post_id={pids} (pages in "
+                  "the same topic cluster as this post). Propose one edit per page, each on different words that "
+                  "name what THAT page covers: INJECTION on 1-4 existing words, or if no words name it, "
+                  "GENERATED_INJECTION rewording at most 6 existing words into an anchor that does. Skip a page only "
+                  "if any link to it here would read wrong.")
+# cluster pages no phrase of the post names (cluster_linker.py checked the post's words against the
+# page's title and terms): words that merely sit nearby would make a link that doesn't fit, so a
+# short rewording that names the page is the first choice there
+REWORD_FIRST_NOTE = ("REWORD FIRST: no words in this paragraph name {what} (that was checked against the page "
+                     "titles and terms). Prefer GENERATED_INJECTION: reword at most 6 existing words of a phrase "
+                     "that talks about the same thing into a short anchor that clearly names what the page covers. "
+                     "Use INJECTION only if 1-4 existing words already name exactly what the page covers. Never put "
+                     "the link on words about something else.")
+KEEP_LINKS_NOTE = ("EXISTING LINKS ARE FIXED: the links already in the text were placed by the editor and stay "
+                   "exactly as they are - never URL_REPLACE, STRING_REPLACE, URL_STRING_REPLACE, GENERATED_REPLACE "
+                   "or remove them, and never put a new anchor inside one.")
+RESERVED_NOTE = ("RESERVED (already being linked in this paragraph - never use these words, or overlap them, "
+                 "as an anchor): {words}")
 
 
 def build_batch_user_prompt(nodes_and_candidates: List[Tuple[LinkableNode, List[Candidate]]],
                             all_nodes_in_order: Optional[List[LinkableNode]] = None,
-                            must_link: Optional[Set[str]] = None) -> str:
+                            must_link: Optional[Set[str]] = None,
+                            reserved: Optional[Dict[str, List[str]]] = None,
+                            reword_first: Optional[Set[str]] = None, keep_links: bool = False) -> str:
     """
     One prompt for several paragraphs ("nodes"). Each node block has its TEXT, its
     EXISTING LINKS (resolved to the target's current title when the target is a
     candidate), optionally a CONTEXT of the paragraphs before and after it
     (all_nodes_in_order), and its candidate pages. When every node shares one
     candidate list, the list is printed once at the top instead of under every node.
-    Nodes in must_link (cluster links, cluster_linker.py) get a MUST LINK line.
+    Nodes in must_link (cluster links, cluster_linker.py) get a MUST LINK line - naming every
+    candidate when there are several. reserved {node_id: [anchors]}: phrases already being
+    linked in that paragraph this run (term links), which MiniMax must leave alone.
     """
     must_link = must_link or set()
+    reserved = reserved or {}
+    reword_first = reword_first or set()
     lines: List[str] = []
+    if keep_links:
+        lines += [KEEP_LINKS_NOTE, ""]
     keys = {tuple(sorted((c.target_post_id, c.title, c.url) for c in cands)) for _, cands in nodes_and_candidates}
     shared = nodes_and_candidates[0][1] if len(keys) == 1 and nodes_and_candidates else None
 
@@ -293,8 +322,16 @@ def build_batch_user_prompt(nodes_and_candidates: List[Tuple[LinkableNode, List[
         if shared is None:
             lines.append("CANDIDATE PAGES FOR THIS NODE (pick target_post_id from here only):")
             lines += [fmt(c) for c in cands]
+        if reserved.get(node.node_id):
+            lines.append(RESERVED_NOTE.format(words=" | ".join(f'"{w}"' for w in reserved[node.node_id])))
         if node.node_id in must_link and cands:
-            lines.append(MUST_LINK_NOTE.format(pid=cands[0].target_post_id))
+            if len(cands) > 1:
+                lines.append(MUST_LINK_MANY.format(pids=", ".join(str(c.target_post_id) for c in cands)))
+            else:
+                lines.append(MUST_LINK_NOTE.format(pid=cands[0].target_post_id))
+            if node.node_id in reword_first:
+                lines.append(REWORD_FIRST_NOTE.format(
+                    what="these pages" if len(cands) > 1 else f"target_post_id={cands[0].target_post_id}"))
         lines.append("")
     return "\n".join(lines)
 
@@ -305,8 +342,10 @@ def build_batch_user_prompt(nodes_and_candidates: List[Tuple[LinkableNode, List[
 _cache: Optional[Dict[str, List[dict]]] = None
 
 
-def _cache_key(node: LinkableNode, candidates: List[Candidate], must: bool = False) -> str:
-    payload = json.dumps({"model": f"{MINIMAX_MODEL}|{_PROMPT_VERSION}" + ("|must-link" if must else ""),
+def _cache_key(node: LinkableNode, candidates: List[Candidate], must: bool = False,
+               reserved: Optional[List[str]] = None, mode: str = "") -> str:
+    payload = json.dumps({"model": f"{MINIMAX_MODEL}|{_PROMPT_VERSION}" + ("|must-link" if must else "") + mode,
+                          "reserved": sorted(reserved or []),
                           "node_text": node.text,
                           "existing_links": [(l.anchor_text, l.href) for l in node.existing_links],
                           "candidates": sorted((c.target_post_id, c.title, c.url, c.excerpt) for c in candidates)},
@@ -400,12 +439,14 @@ def _extract_json_object(text: str) -> str:
 
 
 def _split_into_batches(items: List[Tuple[LinkableNode, List[Candidate]]],
-                        all_nodes_in_order, must_link=None) -> List[List[Tuple[LinkableNode, List[Candidate]]]]:
+                        all_nodes_in_order, must_link=None, reserved=None,
+                        reword_first=None, keep_links=False) -> List[List[Tuple[LinkableNode, List[Candidate]]]]:
     """Greedy fill: as many paragraphs per request as fit MAX_PROMPT_TOKENS (chars / 3)."""
     batches, current = [], []
     for item in items:
         trial = current + [item]
-        if len(build_batch_user_prompt(trial, all_nodes_in_order, must_link)) // 3 > _MAX_PROMPT_TOKENS_PER_REQUEST and current:
+        if len(build_batch_user_prompt(trial, all_nodes_in_order, must_link, reserved, reword_first,
+                                       keep_links)) // 3 > _MAX_PROMPT_TOKENS_PER_REQUEST and current:
             batches.append(current)
             current = [item]
         else:
@@ -413,8 +454,10 @@ def _split_into_batches(items: List[Tuple[LinkableNode, List[Candidate]]],
     return batches + ([current] if current else [])
 
 
-def _call_minimax_for_batch(batch, all_nodes_in_order, must_link=None):
-    user_prompt = build_batch_user_prompt(batch, all_nodes_in_order=all_nodes_in_order, must_link=must_link)
+def _call_minimax_for_batch(batch, all_nodes_in_order, must_link=None, reserved=None, reword_first=None,
+                            keep_links=False):
+    user_prompt = build_batch_user_prompt(batch, all_nodes_in_order=all_nodes_in_order, must_link=must_link,
+                                          reserved=reserved, reword_first=reword_first, keep_links=keep_links)
     choice = _call_with_retry(user_prompt, SYSTEM_PROMPT).choices[0]
     raw = choice.message.content or ""
     finish = getattr(choice, "finish_reason", "unknown")
@@ -441,19 +484,30 @@ def _call_minimax_for_batch(batch, all_nodes_in_order, must_link=None):
 
 def propose_edits_for_nodes_batch(nodes_and_candidates: List[Tuple[LinkableNode, List[Candidate]]],
                                   all_nodes_in_order: Optional[List[LinkableNode]] = None,
-                                  return_debug: bool = False, must_link: Optional[Set[str]] = None):
+                                  return_debug: bool = False, must_link: Optional[Set[str]] = None,
+                                  reserved: Optional[Dict[str, List[str]]] = None,
+                                  reword_first: Optional[Set[str]] = None, keep_links: bool = False):
     """
     Proposals for every (paragraph, candidate pages) pair: cached answers first, the
     rest in as few MiniMax requests as fit. With return_debug, also returns the
     prompts and raw answers (joined with ---BATCH---). must_link: node ids that are cluster
     links - MiniMax is told to link there (rewording up to 6 words if no words fit).
+    reserved: {node_id: [anchors]} already being linked in that paragraph this run.
+    reword_first: node ids where no phrase names the page - rewording is MiniMax's first choice.
+    keep_links: the post's existing links are the editor's and must not be touched.
     """
     must_link = set(must_link or ())
+    reserved = reserved or {}
+    reword_first = set(reword_first or ())
+
+    def key(node, cands):
+        mode = ("|reword-first" if node.node_id in reword_first else "") + ("|keep-links" if keep_links else "")
+        return _cache_key(node, cands, node.node_id in must_link, reserved.get(node.node_id), mode)
     items = [(n, c) for n, c in nodes_and_candidates if c]
     proposals: List[LinkProposal] = []
     to_ask = []
     for node, cands in items:
-        cached = _cache_get(_cache_key(node, cands, node.node_id in must_link))
+        cached = _cache_get(key(node, cands))
         if cached is None:
             to_ask.append((node, cands))
         else:
@@ -461,15 +515,17 @@ def propose_edits_for_nodes_batch(nodes_and_candidates: List[Tuple[LinkableNode,
     if items and len(to_ask) < len(items):
         print(f"{len(items) - len(to_ask)} paragraph(s) answered from the MiniMax cache (free).")
     prompts, raws = [], []
-    batches = _split_into_batches(to_ask, all_nodes_in_order, must_link) if to_ask else []
+    batches = _split_into_batches(to_ask, all_nodes_in_order, must_link, reserved, reword_first,
+                                  keep_links) if to_ask else []
     for i, batch in enumerate(batches, start=1):
         print(f"Calling MiniMax ({MINIMAX_MODEL}) with {len(batch)} paragraph(s), request {i}/{len(batches)}...")
-        got, prompt, raw = _call_minimax_for_batch(batch, all_nodes_in_order, must_link)
+        got, prompt, raw = _call_minimax_for_batch(batch, all_nodes_in_order, must_link, reserved, reword_first,
+                                                   keep_links)
         prompts.append(prompt)
         raws.append(raw)
         for node, cands in batch:       # cache each paragraph's own answer (an empty list is an answer too)
             mine = [p for p in got if p.node_id == node.node_id]
-            _cache_put(_cache_key(node, cands, node.node_id in must_link), mine)
+            _cache_put(key(node, cands), mine)
             proposals.extend(mine)
     if return_debug:
         return proposals, ("\n\n---BATCH---\n\n".join(prompts) or None), ("\n\n---BATCH---\n\n".join(raws) or None)

@@ -363,8 +363,12 @@ main functions.
 | `TOPIC_PIPELINE` | 0 | 1 = topic order |
 | `TOPIC_INTRO_MIN` | 0.40 | fit an intro page needs to take a first mention |
 | `CLUSTER_LINKS` | 1 | hub-and-spoke links (with `TOPIC_PIPELINE=1`) |
-| `CLUSTER_HUB_MIN` / `CLUSTER_SIBLING_MIN` | 0.40 / 0.60 | fit the hub / a spoke needs |
-| `CLUSTER_SIBLINGS` / `CLUSTER_SPOKES` | 4 / 8 | spokes a spoke post / the hub post links at most |
+| `CLUSTER_BROAD_MIN` | 0.60 | fit a same-broad-topic page (another subtopic) needs; every page of the post's own subtopic is aimed for regardless |
+| `CLUSTER_WORDS_PER_LINK` | 50 | cap for huge clusters only: 1 cluster link per this many words of the post (min 3); cluster links don't count toward `LINK_CEILING` |
+| `KEEP_EDITOR_LINKS` | 1 | web app: the editor's internal links stay (before and after), never repaired or linked twice; 0 = the old test mode (removed first) |
+| `EDITOR_REVIEW` | 1 | Jev re-checks every editor link; it moves to another page only when that page fits the editor's words clearly better |
+| `EDITOR_SWAP_MIN` / `EDITOR_SWAP_MARGIN` | 0.75 / 0.20 | how sure, and how much better than the editor's page, the new page must be (Jev's Choice must pick it too); always marked for review |
+| `ANCHOR_CHECK` | 1 | Jev picks how many words each anchor covers (the matched words, or up to `ANCHOR_SHIFT`=3 words wider / narrower, same sentence) |
 | `JEV_MOCK` | 0 | 1 = offline fake Jev (free, meaningless) |
 | `MAX_ANCHOR_WORDS` / `MAX_REWORD_WORDS` | 5 / 6 | MiniMax anchor limits |
 

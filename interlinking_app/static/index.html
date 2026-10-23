@@ -139,6 +139,8 @@
         <div class="legend">
           <span><i class="sw sw-cluster"></i> Cluster link: the post's own topic cluster</span>
           <span><i class="sw sw-para"></i> Paragraph match: any other page a paragraph mentions</span>
+          <span><i class="sw sw-editor"></i> Editor's link: kept as published</span>
+          <span><i class="sw sw-repoint"></i> Editor's link repointed: a clearly better page for the same words</span>
           <label class="sync" id="sync-wrap" hidden><input type="checkbox" id="sync" checked> Scroll both together</label>
         </div>
       </div>
@@ -179,6 +181,11 @@
             <summary id="edits-cluster-summary"><i class="sw sw-cluster"></i> Cluster links</summary>
             <p class="hint edits-hint">The post linked to the pages of its own topic cluster. Click one to find it in the After pane.</p>
             <ol id="edits-cluster"></ol>
+          </details>
+          <details class="edits" id="edits-repoint-group" open hidden>
+            <summary id="edits-repoint-summary"><i class="sw sw-repoint"></i> Editor links repointed</summary>
+            <p class="hint edits-hint">Same words the editor linked; Jev rates the new page a clearly better fit (at least 0.75, and 0.20 above the editor's page). Always marked for review.</p>
+            <ol id="edits-repoint"></ol>
           </details>
           <details class="edits" open>
             <summary id="edits-para-summary"><i class="sw sw-para"></i> Paragraph matches</summary>
