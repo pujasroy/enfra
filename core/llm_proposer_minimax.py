@@ -57,12 +57,17 @@ _MAX_ATTEMPTS = 5                 # connection / server errors
 # M3 thinks before it answers: a request with several paragraphs can take minutes. One clear
 # timeout here; the SDK's own silent retries are off, so the log shows every wait.
 _TIMEOUT_SECONDS = float(os.environ.get("MINIMAX_TIMEOUT", "300"))
+# ...and a cap on one answer's TOTAL time: M3 keeps streaming its thinking, so a very long think
+# never trips the timeout above. Past this, the answer is abandoned and asked again with less
+# thinking (one paragraph rarely needs more than a minute).
+_DEADLINE_SECONDS = float(os.environ.get("MINIMAX_DEADLINE", "120"))
+_RETRY_DEADLINE_SECONDS = float(os.environ.get("MINIMAX_RETRY_DEADLINE", "60"))   # retry rounds: shorter, less thinking
 _BASE_BACKOFF_SECONDS = 3
 _MAX_RATE_LIMIT_ATTEMPTS = 3
 _RATE_LIMIT_RETRY_SECONDS = 20
 CACHE_PATH = data_dir.path("llm_proposal_cache.json")
 # Bump when the prompt changes, so answers to an older prompt aren't reused from the cache.
-_PROMPT_VERSION = "v5-slim-two-ops"
+_PROMPT_VERSION = "v7-jev-words"
 # one paragraph per request, this many at once: each answer comes back in about the time of one
 # paragraph, and a failure only costs that paragraph (MINIMAX_PARAGRAPHS_PER_REQUEST > 1 = batches)
 _PER_REQUEST = int(os.environ.get("MINIMAX_PARAGRAPHS_PER_REQUEST", "1"))
@@ -262,9 +267,10 @@ Rules:
   - Never touch, overlap or put an anchor inside an EXISTING LINK, and never use RESERVED words.
   - An anchor names the page's concept as a noun phrase: never a whole clause, a verb phrase or a
     sentence fragment, and it never starts or ends on a small word (of, for, the, and, with, during...).
-  - target_post_id must be one listed for that node. At most one edit per page; a MUST LINK line says
-    which pages must be linked there, a REWORD FIRST line says rewording is preferred.
-  - If any link to a page would read wrong in this paragraph, leave that page out. Fewer edits is fine.
+  - target_post_id must be one listed for that node. At most one edit per page.
+  - A node WITHOUT a MUST LINK line: leave a page out if a link to it would read wrong (fewer edits is
+    fine). A node WITH a MUST LINK line: those pages were chosen for this paragraph - link each one,
+    and leave a page out only if no phrase in the paragraph is about it at all.
 """
 LINK_SCHEMA = """
 Respond with ONE JSON object: {"proposals": [ ... ]} - each proposal has:
@@ -280,27 +286,31 @@ SYSTEM_PROMPT = FULL_SYSTEM_PROMPT if FULL_PROMPT else LINK_SYSTEM_PROMPT + LINK
 _CONTEXT_CHARS = 400   # surrounding-paragraph text per neighbour, so context doesn't balloon the prompt
 
 
-MUST_LINK_NOTE = ("MUST LINK: this paragraph was picked as the place to link target_post_id={pid} (the writer "
-                  "points the reader to it here, or it is in the same topic cluster as this post). If the text "
-                  "says \"check out our guide on X\" or \"the full walkthrough: X\", link X. Otherwise: INJECTION on 1-4 existing words that name "
-                  "what the page covers; if no words name it, GENERATED_INJECTION rewording at most 6 existing "
-                  "words into an anchor that does. Propose nothing only if any link here would read wrong.")
-MUST_LINK_MANY = ("MUST LINK: this paragraph was picked as the place to link EACH of target_post_id={pids} (pages in "
-                  "the same topic cluster as this post). Propose one edit per page, each on different words that "
-                  "name what THAT page covers: INJECTION on 1-4 existing words, or if no words name it, "
-                  "GENERATED_INJECTION rewording at most 6 existing words into an anchor that does. Skip a page only "
-                  "if any link to it here would read wrong.")
-# cluster pages no phrase of the post names (cluster_linker.py checked the post's words against the
-# page's title and terms): words that merely sit nearby would make a link that doesn't fit, so a
-# short rewording that names the page is the first choice there
-REWORD_FIRST_NOTE = ("REWORD FIRST: no words in this paragraph name {what} (that was checked against the page "
-                     "titles and terms). Prefer GENERATED_INJECTION: reword at most 6 existing words of a phrase "
-                     "that talks about the same thing into a short anchor that clearly names what the page covers. "
-                     "Use INJECTION only if 1-4 existing words already name exactly what the page covers. Never put "
-                     "the link on words about something else.")
+# One instruction per paragraph, never two that pull different ways (MiniMax called the old pair
+# "weird" and went round in circles): what to link, how, and the only reason to leave one out.
+MUST_LINK_NOTE = ("MUST LINK target_post_id={pid} here: the writer points the reader to it in this paragraph "
+                  "(\"check out our guide on X\", \"the full walkthrough: X\" - then link X). Link the 1-4 words "
+                  "that name what the page covers (INJECTION); if no words do, reword at most 6 words of a phrase "
+                  "about it into an anchor that does (GENERATED_INJECTION). Leave it out only if no phrase in this "
+                  "paragraph is about it at all.")
+CLUSTER_LINK_NOTE = ("MUST LINK, REWORD FIRST: link {each}target_post_id={pids} here - {pages} in the same topic "
+                     "cluster as this post, and this paragraph was chosen as the best place. No words here name "
+                     "{them} yet (checked against the titles and terms), so for each page: take a phrase of at most "
+                     "6 words from TEXT that is about the same thing and reword it into a short anchor that names "
+                     "the page (GENERATED_INJECTION) - Prefer GENERATED_INJECTION. If 1-4 words already name the "
+                     "page exactly, link those instead (INJECTION). {different}Leave a page out only if no phrase "
+                     "in this paragraph is about it at all.")
+MUST_LINK_MANY = ("MUST LINK EACH of target_post_id={pids} here (pages in the same topic cluster as this post). "
+                  "One edit per page, each on different words that name what THAT page covers: INJECTION on 1-4 "
+                  "existing words, or if none do, GENERATED_INJECTION rewording at most 6 words. Leave a page out "
+                  "only if no phrase in this paragraph is about it at all.")
 KEEP_LINKS_NOTE = ("EXISTING LINKS ARE FIXED: the links already in the text were placed by the editor and stay "
                    "exactly as they are - never URL_REPLACE, STRING_REPLACE, URL_STRING_REPLACE, GENERATED_REPLACE "
                    "or remove them, and never put a new anchor inside one.")
+WORDS_NOTE = ("WORDS FOR target_post_id={pid}: \"{words}\" - a separate check picked these as the words in this "
+              "paragraph that are about the page. Reword them (existing_plain_text = exactly these words) into a "
+              "short anchor that names what the page covers; if they already name it, link them as they are.")
+FEEDBACK_NOTE = ("LAST TRY for target_post_id={pid} didn't work: {why} Write it differently this time.")
 RESERVED_NOTE = ("RESERVED (already being linked in this paragraph - never use these words, or overlap them, "
                  "as an anchor): {words}")
 
@@ -309,7 +319,9 @@ def build_batch_user_prompt(nodes_and_candidates: List[Tuple[LinkableNode, List[
                             all_nodes_in_order: Optional[List[LinkableNode]] = None,
                             must_link: Optional[Set[str]] = None,
                             reserved: Optional[Dict[str, List[str]]] = None,
-                            reword_first: Optional[Set[str]] = None, keep_links: bool = False) -> str:
+                            reword_first: Optional[Set[str]] = None, keep_links: bool = False,
+                            words: Optional[Dict[str, Dict[int, str]]] = None,
+                            feedback: Optional[Dict[str, Dict[int, str]]] = None) -> str:
     """
     One prompt for several paragraphs ("nodes"). Each node block has its TEXT, its
     EXISTING LINKS (resolved to the target's current title when the target is a
@@ -323,6 +335,7 @@ def build_batch_user_prompt(nodes_and_candidates: List[Tuple[LinkableNode, List[
     must_link = must_link or set()
     reserved = reserved or {}
     reword_first = reword_first or set()
+    words, feedback = words or {}, feedback or {}
     lines: List[str] = []
     if keep_links and FULL_PROMPT:          # the slim prompt never edits existing links anyway
         lines += [KEEP_LINKS_NOTE, ""]
@@ -371,13 +384,23 @@ def build_batch_user_prompt(nodes_and_candidates: List[Tuple[LinkableNode, List[
         if reserved.get(node.node_id):
             lines.append(RESERVED_NOTE.format(words=" | ".join(f'"{w}"' for w in reserved[node.node_id])))
         if node.node_id in must_link and cands:
-            if len(cands) > 1:
-                lines.append(MUST_LINK_MANY.format(pids=", ".join(str(c.target_post_id) for c in cands)))
+            pids = ", ".join(str(c.target_post_id) for c in cands)
+            many = len(cands) > 1
+            if node.node_id in reword_first:
+                lines.append(CLUSTER_LINK_NOTE.format(
+                    each="EACH of " if many else "", pids=pids, pages="pages" if many else "a page",
+                    them="them" if many else "it", different="Each page on different words. " if many else ""))
+            elif many:
+                lines.append(MUST_LINK_MANY.format(pids=pids))
             else:
                 lines.append(MUST_LINK_NOTE.format(pid=cands[0].target_post_id))
-            if node.node_id in reword_first:
-                lines.append(REWORD_FIRST_NOTE.format(
-                    what="these pages" if len(cands) > 1 else f"target_post_id={cands[0].target_post_id}"))
+        for c in cands:
+            w = (words.get(node.node_id) or {}).get(c.target_post_id)
+            if w:
+                lines.append(WORDS_NOTE.format(pid=c.target_post_id, words=w))
+            why = (feedback.get(node.node_id) or {}).get(c.target_post_id)
+            if why:
+                lines.append(FEEDBACK_NOTE.format(pid=c.target_post_id, why=why.rstrip(".") + "."))
         lines.append("")
     return "\n".join(lines)
 
@@ -433,7 +456,12 @@ def _get_client() -> OpenAI:
     return _client
 
 
-def _call_with_retry(user_prompt: str, system_prompt: str):
+class _TooLong(Exception):
+    """One answer ran past MINIMAX_DEADLINE."""
+
+
+def _call_with_retry(user_prompt: str, system_prompt: str, label: str = "", quick: bool = False,
+                     deadline: Optional[float] = None):
     """
     One chat completion, STREAMED: M3 thinks before it answers, and a streamed answer keeps the
     connection busy the whole time instead of sitting silent until a timeout. Returns an object
@@ -444,7 +472,8 @@ def _call_with_retry(user_prompt: str, system_prompt: str):
     """
     from types import SimpleNamespace as NS
     client = _get_client()
-    json_mode, server_errors, rate_limits, quick = True, 0, 0, False
+    json_mode, server_errors, rate_limits = True, 0, 0
+    limit = deadline or _DEADLINE_SECONDS
     while True:
         t0 = time.time()
         try:
@@ -456,7 +485,16 @@ def _call_with_retry(user_prompt: str, system_prompt: str):
             if quick:                      # after a stall: think less, answer sooner
                 kwargs["extra_body"] = {"reasoning_effort": "low"}
             out, thought, finish = [], [], None
-            for chunk in client.chat.completions.create(**kwargs):
+            stream = client.chat.completions.create(**kwargs)
+            for chunk in stream:
+                waited = time.time() - t0
+                if waited > limit:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+                    raise _TooLong(f"{waited:.0f}s, {sum(map(len, thought)):,} characters of thinking, "
+                                   f"{sum(map(len, out)):,} of answer")
                 if not getattr(chunk, "choices", None):
                     continue
                 c = chunk.choices[0]
@@ -468,6 +506,13 @@ def _call_with_retry(user_prompt: str, system_prompt: str):
                     out.append(d.content)
             msg = NS(content="".join(out), reasoning_content="".join(thought))
             return NS(choices=[NS(message=msg, finish_reason=finish)])
+        except _TooLong as e:
+            server_errors += 1
+            if server_errors >= _MAX_ATTEMPTS or quick:      # already the quick try: no third chance
+                raise RuntimeError(f"no answer within {limit:.0f}s ({e})")
+            print(f"  [minimax] {label or 'request'}: over {limit:.0f}s ({e}) - asking again with "
+                  f"less thinking (retry {server_errors}/{_MAX_ATTEMPTS})")
+            quick = True
         except APITimeoutError:
             server_errors += 1
             if server_errors >= _MAX_ATTEMPTS:
@@ -514,15 +559,30 @@ def _extract_json_object(text: str) -> str:
     return text if start == -1 or end < start else text[start:end + 1]
 
 
+def _find_proposals(text: str):
+    """The last complete {"proposals": ...} object anywhere in the text (an answer written after,
+    or inside, an unclosed <think> block, or followed by a sentence) - or None."""
+    dec = json.JSONDecoder()
+    for m in reversed(list(re.finditer(r'\{\s*"proposals"', text or ""))):
+        try:
+            obj, _ = dec.raw_decode(text[m.start():])
+            if isinstance(obj, dict) and isinstance(obj.get("proposals"), list):
+                return obj
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
 def _split_into_batches(items: List[Tuple[LinkableNode, List[Candidate]]],
                         all_nodes_in_order, must_link=None, reserved=None,
-                        reword_first=None, keep_links=False) -> List[List[Tuple[LinkableNode, List[Candidate]]]]:
+                        reword_first=None, keep_links=False, words=None,
+                        feedback=None) -> List[List[Tuple[LinkableNode, List[Candidate]]]]:
     """Greedy fill: as many paragraphs per request as fit MAX_PROMPT_TOKENS (chars / 3)."""
     batches, current = [], []
     for item in items:
         trial = current + [item]
         if len(build_batch_user_prompt(trial, all_nodes_in_order, must_link, reserved, reword_first,
-                                       keep_links)) // 3 > _MAX_PROMPT_TOKENS_PER_REQUEST and current:
+                                       keep_links, words, feedback)) // 3 > _MAX_PROMPT_TOKENS_PER_REQUEST and current:
             batches.append(current)
             current = [item]
         else:
@@ -531,31 +591,32 @@ def _split_into_batches(items: List[Tuple[LinkableNode, List[Candidate]]],
 
 
 def _call_minimax_for_batch(batch, all_nodes_in_order, must_link=None, reserved=None, reword_first=None,
-                            keep_links=False):
+                            keep_links=False, words=None, feedback=None, quick=False):
     user_prompt = build_batch_user_prompt(batch, all_nodes_in_order=all_nodes_in_order, must_link=must_link,
-                                          reserved=reserved, reword_first=reword_first, keep_links=keep_links)
-    choice = _call_with_retry(user_prompt, SYSTEM_PROMPT).choices[0]
-    raw = choice.message.content or ""
-    finish = getattr(choice, "finish_reason", "unknown")
-    # some MiniMax models put the whole answer inside their reasoning: use it from there
-    thought = getattr(choice.message, "reasoning_content", None) or ""
-    if '"proposals"' not in raw and '"proposals"' in thought:
-        raw = thought[thought.rfind('{"proposals"'):] if '{"proposals"' in thought else thought
-    fix = (f"Lower MINIMAX_MAX_PROMPT_TOKENS_PER_REQUEST ({_MAX_PROMPT_TOKENS_PER_REQUEST}) for smaller "
-           f"batches and/or raise MINIMAX_MAX_OUTPUT_TOKENS ({_MAX_OUTPUT_TOKENS}).")
-    if not raw.strip():
-        raise RuntimeError(f"MiniMax returned an empty answer for {len(batch)} paragraphs "
-                           f"(finish_reason={finish!r}): the batch was too big to finish. {fix}")
-    if raw.lstrip().startswith("<think>") and "</think>" not in raw:
-        raise RuntimeError(f"MiniMax ran out of output budget while still reasoning, for {len(batch)} "
-                           f"paragraphs (finish_reason={finish!r}). {fix}")
-    try:
-        parsed = json.loads(_extract_json_object(raw))
-    except json.JSONDecodeError as e:
-        raise RuntimeError(f"MiniMax's answer for {len(batch)} paragraphs wasn't JSON. "
-                           f"It began: {raw[:300]!r}") from e
-    items = parsed["proposals"] if isinstance(parsed, dict) else parsed
-    return [LinkProposal.model_validate(item) for item in items], user_prompt, raw
+                                          reserved=reserved, reword_first=reword_first, keep_links=keep_links,
+                                          words=words, feedback=feedback)
+    label = ", ".join(n.node_id for n, _ in batch)
+    problem = ""
+    for attempt in ((1,) if quick else (1, 2)):   # a garbled answer is asked once more (not in a retry round)
+        choice = _call_with_retry(user_prompt, SYSTEM_PROMPT, label=label, quick=quick or attempt == 2,
+                                  deadline=_RETRY_DEADLINE_SECONDS if quick else None).choices[0]
+        raw = choice.message.content or ""
+        finish = getattr(choice, "finish_reason", "unknown")
+        thought = getattr(choice.message, "reasoning_content", None) or ""
+        parsed = _find_proposals(raw) or _find_proposals(thought)
+        if parsed is None:
+            try:
+                parsed = json.loads(_extract_json_object(raw))
+            except json.JSONDecodeError:
+                parsed = None
+        if parsed is not None:
+            items = parsed["proposals"] if isinstance(parsed, dict) else parsed
+            return [LinkProposal.model_validate(item) for item in items], user_prompt, raw
+        problem = (f"no JSON in the answer (finish_reason={finish!r}, {len(raw):,} characters; "
+                   f"it began: {raw.strip()[:160]!r})")
+        if attempt == 1:
+            print(f"  [minimax] {label}: {problem} - asking again with less thinking")
+    raise RuntimeError(f"MiniMax's answer for {len(batch)} paragraph(s) wasn't JSON, twice: {problem}")
 
 
 class ProposalList(list):
@@ -567,7 +628,9 @@ def propose_edits_for_nodes_batch(nodes_and_candidates: List[Tuple[LinkableNode,
                                   all_nodes_in_order: Optional[List[LinkableNode]] = None,
                                   return_debug: bool = False, must_link: Optional[Set[str]] = None,
                                   reserved: Optional[Dict[str, List[str]]] = None,
-                                  reword_first: Optional[Set[str]] = None, keep_links: bool = False):
+                                  reword_first: Optional[Set[str]] = None, keep_links: bool = False,
+                                  words: Optional[Dict[str, Dict[int, str]]] = None,
+                                  feedback: Optional[Dict[str, Dict[int, str]]] = None, quick: bool = False):
     """
     Proposals for every (paragraph, candidate pages) pair: cached answers first, the
     rest in as few MiniMax requests as fit. With return_debug, also returns the
@@ -576,13 +639,20 @@ def propose_edits_for_nodes_batch(nodes_and_candidates: List[Tuple[LinkableNode,
     reserved: {node_id: [anchors]} already being linked in that paragraph this run.
     reword_first: node ids where no phrase names the page - rewording is MiniMax's first choice.
     keep_links: the post's existing links are the editor's and must not be touched.
+    words: {node_id: {page id: words}} Jev picked for that page there - MiniMax rewords exactly those.
+    feedback: {node_id: {page id: why}} - a retry round: why the last try for that page didn't work.
+    quick: a retry round - less thinking, a shorter time limit.
     """
+    words, feedback = words or {}, feedback or {}
     must_link = set(must_link or ())
     reserved = reserved or {}
     reword_first = set(reword_first or ())
 
     def key(node, cands):
         mode = ("|reword-first" if node.node_id in reword_first else "") + ("|keep-links" if keep_links else "")
+        extra = {k: v for k, v in (("w", words.get(node.node_id)), ("f", feedback.get(node.node_id))) if v}
+        if extra:
+            mode += "|" + json.dumps(extra, sort_keys=True, default=str)
         return _cache_key(node, cands, node.node_id in must_link, reserved.get(node.node_id), mode)
     items = [(n, c) for n, c in nodes_and_candidates if c]
     proposals: List[LinkProposal] = []
@@ -600,7 +670,7 @@ def propose_edits_for_nodes_batch(nodes_and_candidates: List[Tuple[LinkableNode,
         batches = [[item] for item in to_ask]
     else:
         batches = _split_into_batches(to_ask, all_nodes_in_order, must_link, reserved, reword_first,
-                                      keep_links) if to_ask else []
+                                      keep_links, words, feedback) if to_ask else []
     if batches:
         print(f"Calling MiniMax ({MINIMAX_MODEL}) for {len(to_ask)} paragraph(s): {len(batches)} request(s), "
               f"{min(_PARALLEL, len(batches))} at a time...")
@@ -609,7 +679,7 @@ def propose_edits_for_nodes_batch(nodes_and_candidates: List[Tuple[LinkableNode,
         t0 = time.time()
         try:
             got, prompt, raw = _call_minimax_for_batch(batch, all_nodes_in_order, must_link, reserved,
-                                                       reword_first, keep_links)
+                                                       reword_first, keep_links, words, feedback, quick)
             print(f"  [minimax] {', '.join(n.node_id for n, _ in batch)}: {len(got)} edit(s) in {time.time() - t0:.0f}s")
             return batch, (got, prompt, raw), None
         except Exception as exc:          # this paragraph only: the others still come back

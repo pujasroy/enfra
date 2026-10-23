@@ -65,6 +65,10 @@ BROAD_MIN = _f("CLUSTER_BROAD_MIN", "0.60")
 BROAD_RATED = int(_f("CLUSTER_BROAD_RATED", "200"))
 WORDS_PER_LINK = _f("CLUSTER_WORDS_PER_LINK", "50")
 TERM_MIN = _f("CLUSTER_TERM_MIN", "0.40")
+# Jev picks the exact words for a cluster page in its paragraph; when they already work as the
+# anchor (this fit or more), they're linked as they are - no MiniMax at all
+PHRASE_DIRECT = _f("CLUSTER_PHRASE_DIRECT", "0.60")
+PHRASE_OPTIONS = 150             # candidate phrases per paragraph shown to Jev
 MAX_PARAGRAPH_OPTIONS = 120      # a Jev Choice takes up to 254 options; long posts are cut here
 PARAGRAPH_CHARS = 260
 OPTION_CHARS_TOTAL = 18000       # all paragraph options together (~6k tokens), so one question fits a request
@@ -84,6 +88,8 @@ class ClusterPlan:
     targets: List[ClusterTarget] = field(default_factory=list)
     term_links: List = field(default_factory=list)                         # TermLink objects to add
     minimax: List[Tuple[str, object, float]] = field(default_factory=list)  # (node_id, page, fit); a node may repeat
+    phrases: Dict[Tuple[str, int], str] = field(default_factory=dict)       # (node_id, page id) -> words Jev picked
+    backups: Dict[int, Tuple[str, str]] = field(default_factory=dict)       # page id -> (2nd paragraph, its words)
     note: str = ""
     # every page of the cluster, chosen or not: {"page", "fit", "kind", "why"} (for the web app)
     rated: List[Dict] = field(default_factory=list)
@@ -186,9 +192,9 @@ def _from_trace(t: ClusterTarget, trace: Dict[str, List[Dict]], order: Dict[str,
     return term_linker.TermLink(nid, sp["term"], start, t.page, fit, 0.0, {})
 
 
-def _pick_paragraphs(jev, post_state: Dict, targets: List[ClusterTarget], options) -> Dict[int, str]:
-    """Jev Choices, one per page, in one request: the paragraph where a link to it fits best.
-    {page id: node id} for the pages that got one ("none" is allowed)."""
+def _pick_paragraphs(jev, post_state: Dict, targets: List[ClusterTarget], options) -> Dict[int, List[str]]:
+    """Jev Choices, one per page, in one request: the paragraph where a link to it fits best,
+    then the runner-up. {page id: [node id, 2nd node id]} for the pages that got one."""
     import topic_maps as tm
     if not options or not targets:
         return {}
@@ -206,9 +212,89 @@ def _pick_paragraphs(jev, post_state: Dict, targets: List[ClusterTarget], option
     ans = tm._batched(jev, "cluster", post_state, spec)
     out = {}
     for t in targets:
-        ch = ans.get(f"p{t.page.id}", {}).get("choice")
-        if ch and ch != "none":
-            out[t.page.id] = ch[2:]
+        a = ans.get(f"p{t.page.id}", {})
+        ch = a.get("choice")
+        if not ch or ch == "none":
+            continue
+        ranked = [k for k, v in sorted((a.get("probabilities") or {}).items(), key=lambda kv: -kv[1])
+                  if k != "none" and k != ch and v >= 0.05]
+        out[t.page.id] = [ch[2:]] + [k[2:] for k in ranked[:1]]
+    return out
+
+
+def phrase_options(text: str, blocked=()) -> List[Tuple[int, str]]:
+    """(start, phrase) a link could sit on: 1-6 words in one stretch of a sentence, anchor-shaped,
+    the first occurrence of those words, never over an existing link."""
+    toks = [(m.start(), m.end()) for m in term_linker.WORD_RE.finditer(text)]
+    out = []
+    for a in range(len(toks)):
+        for b in range(a + 1, min(len(toks), a + 6) + 1):
+            if b - 1 > a and term_linker._GAP_BREAK.search(text[toks[b - 2][1]:toks[b - 1][0]]):
+                break                          # crossed a comma / full stop: longer spans would too
+            s, e = toks[a][0], toks[b - 1][1]
+            phrase = text[s:e]
+            if any(s < y and x < e for x, y in blocked) or text.find(phrase) != s:
+                continue
+            if term_linker.anchor_ok(phrase, 1.0):
+                out.append((s, phrase))
+    if len(out) > PHRASE_OPTIONS:                # long paragraph: multi-word phrases first
+        out = sorted(out, key=lambda o: (len(o[1].split()) < 2, o[0]))[:PHRASE_OPTIONS]
+        out.sort()
+    return out
+
+
+def _pick_phrases(jev, post_state: Dict, items: List[Tuple[object, object, list]]) -> Dict[Tuple[str, int], Tuple[int, str]]:
+    """items: (page, node, blocked spans). One Jev Choice each, in one request: which words in the
+    paragraph are about what the page covers - where its link should sit (as they are, or reworded).
+    {(node id, page id): (start, phrase)}."""
+    import topic_maps as tm
+    spec, opts = {}, {}
+    for k, (page, node, blocked) in enumerate(items):
+        o = phrase_options(node.text, blocked)
+        if not o:
+            continue
+        opts[k] = o
+        crit = {f"w{i}": ph for i, (_, ph) in enumerate(o)}
+        crit["none"] = "None of these words are about what the page covers"
+        spec[f"q{k}"] = {"type": "choice", "criteria": crit, "instructions": {
+            "paragraph": node.text[:2000],
+            "page": tm._page_obj(page.title, page.meta or "", getattr(page, "page_type", ""), getattr(page, "outline", "")),
+            "question": "Which words in `paragraph` are about what `page` covers - the words a link to `page` "
+                        "should sit on, as they are or slightly reworded?"}}
+    if not spec:
+        return {}
+    ans = tm._batched(jev, "cluster", post_state, spec)
+    out = {}
+    for k, o in opts.items():
+        ch = (ans.get(f"q{k}") or {}).get("choice")
+        if ch and ch != "none" and ch[1:].isdigit() and int(ch[1:]) < len(o):
+            page, node, _ = items[k]
+            out[(node.node_id, page.id)] = o[int(ch[1:])]
+    return out
+
+
+def _rate_phrases(jev, post_state: Dict, items: List[Tuple[object, object, str]]) -> List[float]:
+    """items: (page, node, phrase) - would a reader clicking those words want that page? (the same
+    question phrase links get)."""
+    import topic_maps as tm
+    spec = {}
+    for k, (page, node, phrase) in enumerate(items):
+        cp = tm._page_obj(page.title, page.meta or "", getattr(page, "page_type", ""), getattr(page, "outline", ""))
+        spec[f"q{k}"] = {"type": "noul", "criteria": {"true": term_linker.TERM_TRUE, "false": term_linker.TERM_FALSE},
+                         "instructions": {"paragraph": node.text[:2000], "candidate_page": cp,
+                                          "question": term_linker.Q_TERM_FIT.format(term=phrase)}}
+    if not spec:
+        return []
+    ans = tm._batched(jev, "cluster", post_state, spec)
+    return [(ans.get(f"q{k}") or {}).get("noul", 0.0) for k in range(len(items))]
+
+
+def link_spans_of(node) -> List[Tuple[int, int]]:
+    out, text = [], node.text or ""
+    for l in getattr(node, "existing_links", []) or []:
+        i = text.find(l.anchor_text or "\x00")
+        if i >= 0 and l.anchor_text:
+            out.append((i, i + len(l.anchor_text)))
     return out
 
 
@@ -309,14 +395,40 @@ def plan_cluster(jev, st, inv, post_id: int, post_title: str, nodes, linkable, c
     rest = [t for t in missing if t.page.id not in picks]
     if rest and len(quiet) < len(options):
         picks.update(_pick_paragraphs(jev, post_state, rest, options))
-    for t in missing:
-        nid = picks.get(t.page.id)
+    picks = {pid: ([v] if isinstance(v, str) else list(v)) for pid, v in picks.items()}
+    by_node = {n.node_id: n for n in nodes}
+
+    # Jev picks the words in each chosen paragraph (and the runner-up), then rates them as an anchor:
+    # good enough -> linked as they are; otherwise MiniMax rewords exactly those words
+    items = [(t.page, by_node[nid], spans.get(nid, []) + link_spans_of(by_node[nid]))
+             for t in missing for nid in picks.get(t.page.id, [])[:2] if nid in by_node]
+    words = _pick_phrases(jev, post_state, items) if items else {}
+    firsts = [(t, picks[t.page.id][0]) for t in missing if t.page.id in picks]
+    to_rate = [(t.page, by_node[nid], words[(nid, t.page.id)][1]) for t, nid in firsts if (nid, t.page.id) in words]
+    rated = dict(zip([(n.node_id, pg.id) for pg, n, _ in to_rate], _rate_phrases(jev, post_state, to_rate)))
+    for t in sorted(missing, key=lambda t: -t.fit):
+        ranked = picks.get(t.page.id, [])
+        nid = ranked[0] if ranked else None
         if nid is None or not ok_node(nid):
             t.status = "no place found"
+            continue
+        w = words.get((nid, t.page.id))
+        fit = rated.get((nid, t.page.id), 0.0)
+        if w and fit >= PHRASE_DIRECT and term_linker.anchor_ok(w[1], fit) and not taken(nid, w[0], w[0] + len(w[1])):
+            tl = term_linker.TermLink(nid, w[1], w[0], t.page, fit, 0.0, {})
+            plan.term_links.append(tl)
+            spans.setdefault(nid, []).append((w[0], w[0] + len(w[1])))
+            note_link(nid)
+            t.status, t.node_id = "term", nid
             continue
         note_link(nid)
         t.status, t.node_id = "minimax", nid
         plan.minimax.append((nid, t.page, t.fit))
+        if w and not taken(nid, w[0], w[0] + len(w[1])):
+            plan.phrases[(nid, t.page.id)] = w[1]
+        if len(ranked) > 1 and ranked[1] in by_node and ok_node(ranked[1]):
+            w2 = words.get((ranked[1], t.page.id))
+            plan.backups[t.page.id] = (ranked[1], w2[1] if w2 else "")
 
     role = "hub" if is_hub else "spoke"
     sub_names = ", ".join(st.topics[s]["name"] for s in st.subs_of.get(post_id, []))

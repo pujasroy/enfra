@@ -455,6 +455,25 @@ def apply_edit(parsed: ParsedPost, edit: ValidatedEdit):
         raise ValueError(f"Unknown operation {edit.operation}")
 
 
+def insert_related_line(parsed: ParsedPost, node_id: str, links: List[tuple]) -> None:
+    """A new paragraph "Related: <a>Title</a> · <a>Title</a>" right after the block node_id sits in
+    (after the whole list, for a bullet). links: [(href, title)]. Nothing else changes."""
+    tag = parsed.tag_for(node_id)
+    if tag.name == "li":
+        tag = tag.find_parent(["ul", "ol"]) or tag
+    elif tag.name == "span" and tag.parent is not None and tag.parent.name in ("p", "li", "blockquote"):
+        tag = tag.parent
+    p = parsed.soup.new_tag("p")
+    p.append("Related: ")
+    for i, (href, title) in enumerate(links):
+        if i:
+            p.append(" · ")
+        a = parsed.soup.new_tag("a", href=href)
+        a.string = title
+        p.append(a)
+    tag.insert_after(p)
+
+
 def apply_all(parsed: ParsedPost, edits: List[ValidatedEdit]) -> str:
     """
     Applies every validated edit, then serializes. If ANY edit fails to

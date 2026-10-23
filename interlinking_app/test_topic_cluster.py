@@ -187,10 +187,11 @@ class ClusterTest(unittest.TestCase):
         got = {t.page.id: (t.kind, t.status) for t in p.targets}
         self.assertEqual(got[1], ("hub", "term"), "hub linked on the phrase Jev already scored")
         self.assertEqual(got[2], ("spoke", "already linked"), "an existing link counts")
-        self.assertEqual(got[3], ("spoke", "minimax"), "no phrase: Jev picks a paragraph for MiniMax")
+        self.assertEqual(got[3][0], "spoke")
+        self.assertIn(got[3][1], ("term", "minimax"), "no phrase: Jev picks the paragraph and the words")
         self.assertIn(4, got, "a loosely related page of the SAME subtopic is still aimed for")
         self.assertNotIn(5, got, "another subtopic, not closely related: left out")
-        self.assertEqual([(t.node_id, t.anchor, t.page.id) for t in p.term_links], [("n2", "content refresh", 1)])
+        self.assertIn(("n2", "content refresh", 1), [(t.node_id, t.anchor, t.page.id) for t in p.term_links])
 
     def test_closely_related_broad_topic_page_is_aimed_for(self):
         self.nocap()
@@ -223,8 +224,42 @@ class ClusterTest(unittest.TestCase):
             p = self.plan(jev)
         finally:
             cl._pick_paragraphs = saved
-        in_n3 = sorted(pg.id for n, pg, _ in p.minimax if n == "n3")
-        self.assertEqual(in_n3, [1, 3, 4], "every page Jev placed there goes to MiniMax together")
+        in_n3 = sorted([pg.id for n, pg, _ in p.minimax if n == "n3"] + [t.page.id for t in p.term_links if t.node_id == "n3"])
+        self.assertEqual(in_n3, [1, 3, 4], "every page Jev placed there is linked there (directly or via MiniMax)")
+
+    def _place(self, phrase_fit, ranked=("n3", "n1")):
+        """Page 3 (the checklist page) has no phrase in the post; Jev places it with set answers."""
+        self.nocap()
+        jev = FakeJev({"Content refresh guide": 0.2, "How to refresh old posts": 0.2,
+                       "Content refresh checklist": 0.85, "Content decay explained": 0.2, "Keyword research basics": 0.1})
+        saved = (cl._pick_paragraphs, cl._pick_phrases, cl._rate_phrases)
+        cl._pick_paragraphs = lambda jev, st, targets, options: {t.page.id: list(ranked) for t in targets if t.page.id == 3}
+        cl._pick_phrases = lambda jev, st, items: {(n.node_id, pg.id): (n.text.find("checklist"), "checklist")
+                                                   for pg, n, _ in items if "checklist" in n.text}
+        cl._rate_phrases = lambda jev, st, items: [phrase_fit] * len(items)
+        self.nodes[1] = node("n1", "Start with the posts that lost the most clicks, then work down a checklist.")
+        try:
+            return self.plan(jev)
+        finally:
+            cl._pick_paragraphs, cl._pick_phrases, cl._rate_phrases = saved
+
+    def test_good_words_are_linked_directly_without_minimax(self):
+        p = self._place(0.8)
+        self.assertIn(("n3", "checklist", 3), [(t.node_id, t.anchor, t.page.id) for t in p.term_links])
+        self.assertNotIn(3, [pg.id for _, pg, _ in p.minimax])
+
+    def test_weak_words_go_to_minimax_with_jevs_phrase_and_a_runner_up(self):
+        p = self._place(0.3)
+        self.assertIn(("n3", 3), [(n, pg.id) for n, pg, _ in p.minimax])
+        self.assertEqual(p.phrases[("n3", 3)], "checklist")
+        self.assertEqual(p.backups[3], ("n1", "checklist"))
+
+    def test_phrase_options_stay_inside_a_sentence_and_off_links(self):
+        text = "Use a checklist, then run the same steps on every post."
+        opts = [ph for _, ph in cl.phrase_options(text, [(text.find("every post"), text.find("every post") + 10)])]
+        self.assertIn("run the same steps", opts)
+        self.assertFalse(any("," in o for o in opts))
+        self.assertFalse(any("every post" in o for o in opts))
 
     def test_hub_links_its_spokes_and_not_itself(self):
         self.nocap()

@@ -78,6 +78,44 @@ class CallTest(unittest.TestCase):
         with self.assertRaises(Exception):
             REAL(self.items(["BROKEN one.", "BROKEN two."]))
 
+    def test_garbled_answer_is_asked_again_with_less_thinking(self):
+        answers = iter(["<think>\nWe need output JSON only. Need carefully follow weird requirement each must link",
+                        '{"proposals": [{"node_id": "n0", "operation": "INJECTION", "new_anchor_text": "content decay", '
+                        '"target_post_id": 7}]}'])
+        seen = []
+
+        def create(**kw):
+            seen.append(kw.get("extra_body"))
+            return iter([chunk(content=next(answers), finish="stop")])
+        self.client.chat = NS(completions=NS(create=create))
+        got = REAL(self.items(["Content decay hurts old posts."]))
+        self.assertEqual([p.node_id for p in got], ["n0"])
+        self.assertEqual(seen, [None, {"reasoning_effort": "low"}])
+
+    def test_answer_inside_an_unclosed_think_block_is_found(self):
+        txt = ('<think>\nok so the anchor is content decay.\n{"proposals": [{"node_id": "n0", "operation": '
+               '"INJECTION", "new_anchor_text": "content decay", "target_post_id": 7}]} that should do')
+        self.client.chat = NS(completions=NS(create=lambda **kw: iter([chunk(content=txt, finish="length")])))
+        got = REAL(self.items(["Content decay hurts old posts."]))
+        self.assertEqual([p.new_anchor_text for p in got], ["content decay"])
+
+    def test_cluster_paragraph_gets_one_consistent_instruction(self):
+        n = LinkableNode(node_id="n1", text="Old pages slowly lose their search traffic.", tag_name="p")
+        c = [Candidate(target_post_id=7, title="Content decay guide", url="https://s.com/decay/")]
+        prompt = mm.build_batch_user_prompt([(n, c)], must_link={"n1"}, reword_first={"n1"})
+        self.assertEqual(prompt.count("MUST LINK"), 1)
+        self.assertNotIn("would read wrong", prompt.split("--- NODE n1 ---")[1])
+        self.assertIn("Leave a page out only if no phrase in this paragraph is about it at all", prompt)
+
+    def test_jevs_words_and_retry_feedback_reach_minimax(self):
+        n = LinkableNode(node_id="n1", text="Old pages slowly lose their search traffic.", tag_name="p")
+        c = [Candidate(target_post_id=7, title="Content decay guide", url="https://s.com/decay/")]
+        prompt = mm.build_batch_user_prompt([(n, c)], must_link={"n1"}, reword_first={"n1"},
+                                            words={"n1": {7: "lose their search traffic"}},
+                                            feedback={"n1": {7: 'your anchor "x" was refused - too long'}})
+        self.assertIn('WORDS FOR target_post_id=7: "lose their search traffic"', prompt)
+        self.assertIn("LAST TRY for target_post_id=7 didn't work", prompt)
+
     def test_slim_prompt_only_adds_links(self):
         self.assertIn("Two operations, nothing else", mm.SYSTEM_PROMPT)
         for op in ("URL_REPLACE", "STRING_REPLACE", "GENERATED_REPLACE", "REMOVE_LINK"):

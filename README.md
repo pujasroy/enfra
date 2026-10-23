@@ -373,6 +373,9 @@ main functions.
 | `MINIMAX_PARALLEL` | 4 | MiniMax requests at once - one paragraph each (`MINIMAX_PARAGRAPHS_PER_REQUEST`, default 1); a failure only costs that paragraph |
 | `MINIMAX_TIMEOUT` | 300 | seconds without any streamed data before a request counts as stalled (then retried with less thinking) |
 | `MINIMAX_PROMPT` | slim | `slim`: MiniMax only adds links (INJECTION / GENERATED_INJECTION) on Jev's page; `full`: the old six-operation prompt |
+| `CLUSTER_PHRASE_DIRECT` | 0.60 | Jev picks the words for each cluster page in its paragraph; at this fit they are linked as they are (no MiniMax) |
+| `CLUSTER_RETRY` | 1 | a cluster page MiniMax didn't link gets two quick rounds: the same words with the reason it failed, then Jev's runner-up paragraph (`MINIMAX_RETRY_DEADLINE`=60s, one try each) |
+| `CLUSTER_RELATED_LINE` / `CLUSTER_RELATED_MIN` / `CLUSTER_RELATED_MAX` | 1 / 0.80 / 3 | the safety net: a cluster page at least this related that is still unlinked gets a "Related: <link>" line after its paragraph (always reviewed), at most 3 per post |
 | `JEV_MOCK` | 0 | 1 = offline fake Jev (free, meaningless) |
 | `MAX_ANCHOR_WORDS` / `MAX_REWORD_WORDS` | 5 / 6 | MiniMax anchor limits |
 

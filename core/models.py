@@ -71,6 +71,9 @@ class Operation(str, Enum):
                                                   # is LLM-generated, not verbatim node text
     GENERATED_INJECTION = "GENERATED_INJECTION" # like INJECTION, but the new anchor/clause
                                                   # is LLM-generated, not verbatim node text
+    # a short "Related: <link>" line added after a paragraph - only for a cluster page Jev rates
+    # very close to the post that no words in the post could carry (pipeline.py, always reviewed)
+    RELATED_LINE = "RELATED_LINE"
 
 
 class ExistingLink(BaseModel):

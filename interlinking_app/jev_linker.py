@@ -174,6 +174,8 @@ class NodeDecision:
     # cluster pages MiniMax must link in this paragraph (cluster_linker; several may share one,
     # next to the term links above)
     cluster_pages: list = field(default_factory=list)
+    cluster_phrases: dict = field(default_factory=dict)   # page id -> the words Jev picked for it here
+    cluster_fit: dict = field(default_factory=dict)       # page id -> how related Jev rates it to the post
 
 
 # ==========================================================================
@@ -787,6 +789,10 @@ def select_targets(parsed, post_id: int, inv: Inventory, site_key: str,
                             nid, page, [page], fit, False, f"cluster: {page.title} (fit {fit:.2f}) - MiniMax writes the anchor",
                             {page.id: fit}, page.id, [page.id], sec_of[nid], "cluster")
                     d.cluster_pages.append(page)
+                    d.cluster_fit[page.id] = fit
+                    if (nid, page.id) in plan.phrases:
+                        d.cluster_phrases[page.id] = plan.phrases[(nid, page.id)]
+                stats.cluster_backups = dict(plan.backups)
                 stats.cluster_links = len(plan.term_links) + len(plan.minimax)
                 stats.cluster_note = plan.note
                 stats.cluster_targets = [{"url": t.page.url, "title": t.page.title, "kind": t.kind,
