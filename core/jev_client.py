@@ -78,9 +78,11 @@ CTA_RE = re.compile(
 @dataclass
 class JevStats:
     tokens: Dict[str, int] = field(default_factory=lambda: {"terms": 0, "stage1": 0, "delta": 0, "stage2": 0, "stage3": 0,
-                                                            "topics": 0, "roles": 0, "sort": 0, "cluster": 0})
+                                                            "topics": 0, "roles": 0, "sort": 0, "cluster": 0,
+                                                            "anchors": 0, "editor": 0})
     calls: Dict[str, int] = field(default_factory=lambda: {"terms": 0, "stage1": 0, "delta": 0, "stage2": 0, "stage3": 0,
-                                                           "topics": 0, "roles": 0, "sort": 0, "cluster": 0})
+                                                           "topics": 0, "roles": 0, "sort": 0, "cluster": 0,
+                                                            "anchors": 0, "editor": 0})
     term_links: int = 0
     terms_judged: int = 0
     fallback_links: int = 0
@@ -91,6 +93,9 @@ class JevStats:
     topic_moved: int = 0                # first mentions moved to the topic's introduction page
     cluster_note: str = ""              # cluster_linker: the post's cluster and what happened to each page
     title_links_found: int = 0          # places a paragraph quotes a page's title word for word
+    anchor_spans: tuple = (0, 0)        # anchors Jev checked for how many words they cover, and how many changed
+    editor_links: tuple = (0, 0)        # editor links Jev reviewed, and how many it repointed to a better page
+    editor_swaps: list = field(default_factory=list)   # [{node_id, anchor, href, old, new, old_fit, new_fit}]
     comma_anchors: tuple = (0, 0)       # anchors with a comma Jev checked, and how many it accepted as one name
     cue_fallback: int = 0               # pointer-phrase paragraphs ("check out our guide on...") sent to MiniMax
     cluster_links: int = 0              # cluster pages linked this run (by phrase + via MiniMax)
@@ -125,7 +130,8 @@ class JevStats:
     def lines(self) -> List[str]:
         mode = "MOCK (word overlap, not real Jev)" if self.mock else f"Jev {JEV_MODEL}"
         out = [f"mode: {mode}"]
-        for st in ("terms", "stage1", "delta", "stage2", "stage3", "topics", "roles", "sort", "cluster"):
+        for st in ("terms", "stage1", "delta", "stage2", "stage3", "topics", "roles", "sort", "cluster",
+                   "anchors", "editor"):
             if self.calls[st]:
                 out.append(f"{st:<7} {self.calls[st]:>4} calls  {self.tokens[st]:>10,} tokens  "
                            f"${self.tokens[st] / 1e6 * PRICE_PER_M:.4f}")
@@ -142,6 +148,10 @@ class JevStats:
             out.append(f"punctuated anchors: {self.comma_anchors[0]} checked by Jev, {self.comma_anchors[1]} read as one name")
         if self.cluster_note:
             out.append(f"cluster: {self.cluster_note}")
+        if self.anchor_spans[0]:
+            out.append(f"anchor spans: {self.anchor_spans[0]} checked by Jev, {self.anchor_spans[1]} widened / narrowed")
+        if self.editor_links[0]:
+            out.append(f"editor links: {self.editor_links[0]} reviewed by Jev, {self.editor_links[1]} repointed to a better page")
         if self.crowd_moved or self.crowd_dropped:
             out.append(f"crowding: {self.crowd_moved} links moved to a less busy mention, "
                        f"{self.crowd_dropped} pages skipped (every mention was in a crowded spot)")

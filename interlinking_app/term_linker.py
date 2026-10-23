@@ -53,7 +53,9 @@ Settings (env vars):
                                How many links a post gets is decided by the quality bars (TERM_KEEP,
                                one link per page, MAX_LINKS_PER_NODE, crowding) - not by a quota.
                                (LINK_DENSITY, the old name, still works as an override.)
-  MAX_LINKS_PER_NODE    2      links per paragraph
+  MAX_LINKS_PER_NODE    2      links per paragraph before a spot counts as busy. Busy spots never
+                               cost a link: it moves to the page's next calm mention, or stays
+                               stacked when there is none (same for crowding and the adjacent nudge)
   FIRST_MENTION_SLACK   0.20   a later mention only wins if it scores this much higher
   TERM_SKIP_OPENING     1      never link in the post's opening paragraph if the page has another mention
   TERM_BULLET_NUDGE     0.10   a mention in a bullet counts this much weaker (a nudge, not a ban)
@@ -691,6 +693,89 @@ def judge_punctuation(jev, items: List[Tuple[str, str, object]], stage: str = "t
     return [ans.get(f"q{i}", {}).get("noul", 0.0) for i in range(len(items))]
 
 
+# --------------------------------------------------------------------------
+# How many words the anchor covers: Jev decides
+# --------------------------------------------------------------------------
+# The phrase that matched (or the words MiniMax picked) can be a word short or long of the
+# real name: "during" where the name is "during opioid withdrawal", or "guide to content
+# refresh" where "content refresh" is the name. Options: the chosen words, and every span up
+# to ANCHOR_SHIFT words wider or narrower on either side - same sentence, no punctuation
+# crossed, never over another link. One Jev Choice per link picks the span (all in one request).
+ANCHOR_CHECK = os.environ.get("ANCHOR_CHECK", "1") == "1"
+ANCHOR_SHIFT = int(_f("ANCHOR_SHIFT", "3"))
+ANCHOR_MAX_WORDS = int(_f("ANCHOR_MAX_WORDS", "8"))
+ANCHOR_OPTIONS = 14
+Q_ANCHOR = ("A link to `page` will go on one of these phrases from `paragraph`. Which phrase is the best anchor "
+            "text: it names what `page` covers - the whole name, with no word of it cut off - and has no extra "
+            "words that aren't part of that name?")
+_GAP_BREAK = re.compile(r"[.!?;:,()\[\]\"“”—–]|\s-\s")
+
+
+def span_options(text: str, start: int, anchor: str, blocked: Iterable[Tuple[int, int]] = ()) -> List[Tuple[int, str]]:
+    """(start, phrase) options around the chosen words; the chosen words first."""
+    toks = [(m.start(), m.end()) for m in WORD_RE.finditer(text)]
+    end = start + len(anchor)
+    idx = [k for k, (a, b) in enumerate(toks) if a < end and b > start]
+    if not idx:
+        return [(start, anchor)]
+    i, j = idx[0], idx[-1] + 1                  # tokens [i, j)
+    blocked = [(a, b) for a, b in blocked if not (a == start and b == end)]
+    out, seen = [(start, anchor)], {(start, end)}
+
+    def joined(a, b):                            # tokens a..b-1 sit in one stretch of plain words
+        return not any(_GAP_BREAK.search(text[toks[k][1]:toks[k + 1][0]]) for k in range(a, b - 1))
+
+    for a in range(max(0, i - ANCHOR_SHIFT), min(j, i + ANCHOR_SHIFT + 1)):
+        for b in range(max(a + 1, j - ANCHOR_SHIFT), min(len(toks), j + ANCHOR_SHIFT) + 1):
+            if b - a > max(ANCHOR_MAX_WORDS, j - i) or not joined(a, b):
+                continue
+            s, e = toks[a][0], toks[b - 1][1]
+            if (s, e) in seen or any(s < y and x < e for x, y in blocked):
+                continue
+            phrase = text[s:e]
+            if text.find(phrase) != s:           # the patcher links the FIRST occurrence
+                continue
+            if not anchor_ok(phrase, 1.0, punct_ok=needs_punct_check(anchor)):
+                continue
+            seen.add((s, e))
+            out.append((s, phrase))
+    # closest to the chosen words first, so a long post keeps the sensible ones
+    out[1:] = sorted(out[1:], key=lambda o: abs(o[0] - start) + abs(o[0] + len(o[1]) - end))
+    return out[:ANCHOR_OPTIONS]
+
+
+def refine_anchors(jev, items: List[Dict]) -> List[Tuple[int, str]]:
+    """
+    items: {"text", "start", "anchor", "page", "blocked": [(s, e), ...]} - one per link.
+    Returns the (start, anchor) Jev picks for each (the original when there is nothing to choose).
+    """
+    out = [(it["start"], it["anchor"]) for it in items]
+    if not ANCHOR_CHECK or jev is None:
+        return out
+    spec, opts = {}, {}
+    for k, it in enumerate(items):
+        o = span_options(it["text"], it["start"], it["anchor"], it.get("blocked", ()))
+        if len(o) < 2:
+            continue
+        opts[k] = o
+        p = it["page"]
+        kind = page_types.label(getattr(p, "page_type", "blog"))
+        spec[f"q{k}"] = {"type": "choice", "criteria": {f"a{n}": ph for n, (_, ph) in enumerate(o)},
+                         "instructions": {"paragraph": it["text"][:2000], "question": Q_ANCHOR,
+                                          "page": {"title": p.title, **({"page_type": kind} if kind else {}),
+                                                   **({"outline": p.outline} if getattr(p, "outline", "") else {})}}}
+    keys = list(spec)
+    ans: Dict = {}
+    for c in range(0, len(keys), 32):
+        ans.update(jev.ask("anchors", {"task": "best anchor span"}, {q: spec[q] for q in keys[c:c + 32]}))
+    for k, o in opts.items():
+        ch = (ans.get(f"q{k}") or {}).get("choice") or "a0"
+        n = int(ch[1:]) if ch[1:].isdigit() else 0
+        if 0 <= n < len(o):
+            out[k] = o[n]
+    return out
+
+
 def link_budget(nodes) -> int:
     """The most links a post may get - a loose anti-spam ceiling, not a target. Every link that clears
     the quality bars is placed until this is reached (rarely: 1 link per 50 words by default)."""
@@ -890,32 +975,59 @@ def select_links(found: List[TermLink], node_order: Dict[str, int], budget: int,
     n_commercial = 0
     per_node: Dict[str, int] = defaultdict(int)
     spans_used: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
-    for t in preferred:
-        if len(chosen) >= budget:
-            break
-        if used_pages.get(t.page.id, 0) >= links_per_page or per_node[t.node_id] >= MAX_LINKS_PER_NODE:
-            continue
-        if any(not (t.start + len(t.anchor) <= a or t.start >= b) for a, b in spans_used[t.node_id]):
-            continue
-        if t.kind != "title" and not anchor_ok(t.anchor, t.score, t.punct_ok):
-            continue
-        if ADJACENT_NUDGE > 0 and not t.strong and beside(t) and any(
-                o.score >= t.score - ADJACENT_NUDGE and not beside(o) for o in backups_of.get(t.page.id, ())):
-            continue                         # a comparable mention elsewhere: it gets the link instead
-        is_com = getattr(t.page, "page_type", "blog") in page_types.COMMERCIAL
-        if is_com and commercial_max is not None and n_commercial >= commercial_max:
-            continue
-        if crowd is not None and not crowd.fits(t.node_id, t.anchor):
-            crowd.skipped.append((t.node_id, t.page.id))
-            continue
+    # STACKING NEVER COSTS A LINK. A link Jev passed whose spot is busy (paragraph full, crowded
+    # stretch, right next to another link) moves to the same page's next mention when that one
+    # is calm; with no calm mention anywhere it goes back where it was, stacked (second pass).
+    stacked: Dict[int, List[TermLink]] = defaultdict(list)
+
+    def place(t: TermLink) -> None:
+        nonlocal n_commercial
         if crowd is not None:
             crowd.add(t.node_id)
-        n_commercial += int(is_com)
+        n_commercial += int(getattr(t.page, "page_type", "blog") in page_types.COMMERCIAL)
         chosen.append(t)
         linked_nodes.add(t.node_id)
         used_pages[t.page.id] = used_pages.get(t.page.id, 0) + 1
         per_node[t.node_id] += 1
         spans_used[t.node_id].append((t.start, t.start + len(t.anchor)))
+
+    def overlaps(t: TermLink) -> bool:
+        return any(not (t.start + len(t.anchor) <= a or t.start >= b) for a, b in spans_used[t.node_id])
+
+    for t in preferred:
+        if len(chosen) >= budget:
+            break
+        if used_pages.get(t.page.id, 0) >= links_per_page or overlaps(t):
+            continue
+        if t.kind != "title" and not anchor_ok(t.anchor, t.score, t.punct_ok):
+            continue
+        is_com = getattr(t.page, "page_type", "blog") in page_types.COMMERCIAL
+        if is_com and commercial_max is not None and n_commercial >= commercial_max:
+            continue
+        busy = per_node[t.node_id] >= MAX_LINKS_PER_NODE
+        if not busy and crowd is not None and not crowd.fits(t.node_id, t.anchor):
+            crowd.skipped.append((t.node_id, t.page.id))
+            busy = True
+        if not busy and ADJACENT_NUDGE > 0 and not t.strong and beside(t) and any(
+                o.score >= t.score - ADJACENT_NUDGE and not beside(o) for o in backups_of.get(t.page.id, ())):
+            busy = True                      # a comparable mention elsewhere: it gets the link instead
+        if busy:
+            stacked[t.page.id].append(t)     # try the page's other mentions first
+            continue
+        place(t)
+
+    # second pass: pages whose every mention was busy - link the best one anyway, stacked
+    for pid, opts in sorted(stacked.items(), key=lambda kv: -max(eff(o) for o in kv[1])):
+        if len(chosen) >= budget:
+            break
+        if used_pages.get(pid, 0) >= links_per_page:
+            continue                         # it found a calm mention after all
+        if commercial_max is not None and n_commercial >= commercial_max and \
+                getattr(opts[0].page, "page_type", "blog") in page_types.COMMERCIAL:
+            continue
+        t = next((o for o in opts if not overlaps(o)), None)
+        if t is not None:
+            place(t)
 
     # the intro gets a link: editors almost always link the paragraph that
     # introduces the topic. Move (or add) the best intro mention there.
@@ -924,7 +1036,7 @@ def select_links(found: List[TermLink], node_order: Dict[str, int], budget: int,
         pinned = {c.page.id for c in chosen if c.strong}
         cands = [t for t in found if t.node_id in intro and t.node_id != opening and t.score >= TERM_KEEP
                  and t.page.id not in pinned
-                 and anchor_ok(t.anchor, t.score, t.punct_ok) and per_node[t.node_id] < MAX_LINKS_PER_NODE
+                 and anchor_ok(t.anchor, t.score, t.punct_ok) and not overlaps(t)
                  and not (commercial_max is not None and n_commercial >= commercial_max
                           and getattr(t.page, "page_type", "blog") in page_types.COMMERCIAL
                           and t.page.id not in {c.page.id for c in chosen})]
