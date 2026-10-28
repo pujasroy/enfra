@@ -273,6 +273,7 @@ class AssignmentTest(unittest.TestCase):
 
 
 import term_linker  # noqa: E402
+term_linker.ABOUT_CHECK = False   # these tests drive MiniMax directly; the gate has its own test
 
 
 class TermTest(unittest.TestCase):

@@ -781,13 +781,24 @@ def refine_anchors(jev, items: List[Dict]) -> List[Tuple[int, str]]:
 # --------------------------------------------------------------------------
 REWORD_CHECK = os.environ.get("REWORD_CHECK", "1") == "1"
 REWORD_KEEP = _f("REWORD_KEEP", "0.60")
-Q_REWORD = ("In `paragraph`, the words `original` would be replaced by `reworded`, and `reworded` would become "
-            "a link to `page`. Does `reworded` clearly name what `page` covers, and does the sentence still "
-            "mean the same thing and read naturally with it?")
-REWORD_TRUE = ("Yes: the new words name the page's subject, and the sentence keeps its meaning, grammar and "
+Q_REWORD = ("In `paragraph`, the words `original` would be replaced by `reworded`, and `reworded` (or only its "
+            "part in [square brackets], when it has one) would become a link to `page`. Do the linked words tell a "
+            "reader what `page` is about - its subject as its summary and outline describe it (they needn't repeat "
+            "its title, which may be a story or a question) - and does the sentence still mean the same thing and "
+            "read naturally with it?")
+REWORD_TRUE = ("Yes: the linked words name the page's subject, and the sentence keeps its meaning, grammar and "
                "tone - an editor could have written it")
-REWORD_FALSE = ("No: the new words don't really name the page, change what the sentence says, or read "
+REWORD_FALSE = ("No: the linked words don't say what the page is about, change what the sentence says, or read "
                 "awkwardly or forced")
+
+
+def _page_brief(page) -> Dict:
+    """What Jev is shown about a page: title, summary (meta description), type, outline."""
+    kind = page_types.label(getattr(page, "page_type", "blog"))
+    meta = getattr(page, "meta", "") or ""
+    return {"title": page.title, **({"summary": meta[:300]} if meta else {}),
+            **({"page_type": kind} if kind else {}),
+            **({"outline": page.outline} if getattr(page, "outline", "") else {})}
 
 
 def judge_rewordings(jev, items: List[Tuple[str, str, str, object]], stage: str = "anchors") -> List[float]:
@@ -799,13 +810,60 @@ def judge_rewordings(jev, items: List[Tuple[str, str, str, object]], stage: str 
         kind = page_types.label(getattr(page, "page_type", "blog"))
         spec[f"q{i}"] = {"type": "noul", "criteria": {"true": REWORD_TRUE, "false": REWORD_FALSE},
                          "instructions": {"paragraph": text[:2000], "original": original, "reworded": reworded,
-                                          "page": {"title": page.title, **({"page_type": kind} if kind else {}),
-                                                   **({"outline": page.outline} if getattr(page, "outline", "") else {})},
-                                          "question": Q_REWORD}}
+                                          "page": _page_brief(page), "question": Q_REWORD}}
     ans: Dict = {}
     keys = list(spec)
     for s in range(0, len(keys), 32):
         ans.update(jev.ask(stage, {"task": "is this rewording a good link?"}, {k: spec[k] for k in keys[s:s + 32]}))
+    return [ans.get(f"q{i}", {}).get("noul", 0.0) for i in range(len(items))]
+
+
+# --------------------------------------------------------------------------
+# Before MiniMax is asked to link a page in a paragraph: is the paragraph really about it?
+# --------------------------------------------------------------------------
+ABOUT_CHECK = os.environ.get("ABOUT_CHECK", "1") == "1"
+ABOUT_KEEP = _f("ABOUT_KEEP", "0.50")
+Q_ABOUT = ("Does `paragraph` itself discuss the subject of `page` - what a reader clicking through would find "
+           "there - so a link to `page` belongs in it? A related, broader or neighbouring topic is not enough.")
+ABOUT_TRUE = "Yes: the paragraph talks about what the page covers; a link to it would fit naturally here"
+ABOUT_FALSE = ("No: the paragraph is about something else - only a related or broader topic - so the link would "
+               "need the sentence changed to fit")
+
+
+def judge_about(jev, items: List[Tuple[str, object]], stage: str = "anchors") -> List[float]:
+    """items: (paragraph, page) -> Jev yes/no: does the paragraph really discuss the page's subject?"""
+    if not items:
+        return []
+    spec = {}
+    for i, (text, page) in enumerate(items):
+        kind = page_types.label(getattr(page, "page_type", "blog"))
+        spec[f"q{i}"] = {"type": "noul", "criteria": {"true": ABOUT_TRUE, "false": ABOUT_FALSE},
+                         "instructions": {"paragraph": text[:2000], "page": _page_brief(page), "question": Q_ABOUT}}
+    ans: Dict = {}
+    keys = list(spec)
+    for s in range(0, len(keys), 32):
+        ans.update(jev.ask(stage, {"task": "does this paragraph discuss this page's subject?"},
+                           {k: spec[k] for k in keys[s:s + 32]}))
+    return [ans.get(f"q{i}", {}).get("noul", 0.0) for i in range(len(items))]
+
+
+Q_NAMES = ("A link on the words `anchor` in `paragraph` goes to `page`. Do these words tell a reader what `page` "
+           "is about - its subject as its summary and outline describe it - so they know where the link goes? Not "
+           "just a word its title happens to use, and not a loosely related idea.")
+NAMES_TRUE = "Yes: from these words a reader can tell what the linked page is about"
+NAMES_FALSE = "No: the words share a word with the page or touch a related idea, but don't say what it's about"
+NAMES_KEEP = _f("NAMES_KEEP", "0.60")
+
+
+def judge_naming(jev, items: List[Tuple[str, str, object]], stage: str = "anchors") -> List[float]:
+    """items: (paragraph, anchor, page) -> Jev yes/no: do these words say what the page is about?"""
+    if not items:
+        return []
+    spec = {f"q{i}": {"type": "noul", "criteria": {"true": NAMES_TRUE, "false": NAMES_FALSE},
+                      "instructions": {"paragraph": text[:2000], "anchor": anchor, "page": _page_brief(page),
+                                       "question": Q_NAMES}}
+            for i, (text, anchor, page) in enumerate(items)}
+    ans = jev.ask(stage, {"task": "do these link words say what the page is about?"}, spec)
     return [ans.get(f"q{i}", {}).get("noul", 0.0) for i in range(len(items))]
 
 

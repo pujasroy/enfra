@@ -31,7 +31,7 @@ base URL. Needs MINIMAX_API_KEY. topic_maps.py also uses this module's client to
 a site's topics.
 
 Settings: MINIMAX_MODEL (MiniMax-M3; M2.7 was retired by MiniMax in Oct 2026), MINIMAX_MAX_PROMPT_TOKENS_PER_REQUEST (20,000),
-MINIMAX_MAX_OUTPUT_TOKENS (28,000 - MiniMax is a reasoning model, so the output budget
+MINIMAX_MAX_OUTPUT_TOKENS (16,000 - MiniMax is a reasoning model, so the output budget
 must cover its thinking as well as the answer).
 """
 from __future__ import annotations
@@ -53,7 +53,7 @@ from models import Candidate, LinkableNode, LinkProposal
 MINIMAX_BASE_URL = "https://api.minimax.io/v1"
 MINIMAX_MODEL = os.environ.get("MINIMAX_MODEL", "MiniMax-M3")
 _MAX_PROMPT_TOKENS_PER_REQUEST = int(os.environ.get("MINIMAX_MAX_PROMPT_TOKENS_PER_REQUEST", "20000"))
-_MAX_OUTPUT_TOKENS = int(os.environ.get("MINIMAX_MAX_OUTPUT_TOKENS", "28000"))
+_MAX_OUTPUT_TOKENS = int(os.environ.get("MINIMAX_MAX_OUTPUT_TOKENS", "16000"))
 _MAX_ATTEMPTS = 5                 # connection / server errors
 # M3 thinks before it answers: a request with several paragraphs can take minutes. One clear
 # timeout here; the SDK's own silent retries are off, so the log shows every wait.
@@ -68,7 +68,7 @@ _MAX_RATE_LIMIT_ATTEMPTS = 3
 _RATE_LIMIT_RETRY_SECONDS = 20
 CACHE_PATH = data_dir.path("llm_proposal_cache.json")
 # Bump when the prompt changes, so answers to an older prompt aren't reused from the cache.
-_PROMPT_VERSION = "v7-jev-words"
+_PROMPT_VERSION = "v9-replacement-only"
 # one paragraph per request, this many at once: each answer comes back in about the time of one
 # paragraph, and a failure only costs that paragraph (MINIMAX_PARAGRAPHS_PER_REQUEST > 1 = batches)
 _PER_REQUEST = int(os.environ.get("MINIMAX_PARAGRAPHS_PER_REQUEST", "1"))
@@ -249,37 +249,42 @@ FULL_SYSTEM_PROMPT = BATCH_SYSTEM_PROMPT + SCHEMA_INSTRUCTIONS + ANCHOR_STYLE_RU
 
 # What MiniMax is for now: the page is already chosen (Jev); MiniMax only picks or rewords the words
 # the link sits on. Two operations, short instructions - less to think about, nothing to contradict.
-LINK_SYSTEM_PROMPT = """You write internal links for a blog post. You get a paragraph (sometimes a few, each
-under a "--- NODE <id> ---" header) and, for each, the site page(s) to link from it. The page was
-already chosen by a separate relevance check: your only job is the WORDS the link sits on.
+LINK_SYSTEM_PROMPT = """You place internal links in a blog post. You get a paragraph (sometimes a few, each
+under a "--- NODE <id> ---" header) and, for each, the site page(s) a separate check suggested for it.
+Your job: decide whether the paragraph really talks about each page's subject, and if it does, put
+the link on the right words. This is a small task - decide quickly.
 
-Two operations, nothing else:
-  INJECTION - link 1-4 words that are already in the paragraph, copied verbatim. Use it when those
-    words clearly name what the page covers ("content decay" for a content-decay guide).
-  GENERATED_INJECTION - reword a short phrase that is already in the paragraph (existing_plain_text:
-    at most 6 words, copied verbatim, not part of a link) into a 2-6 word anchor that names what the
-    page covers (generated_text). Use it when the paragraph talks about the page's subject only in
-    loose words ("pages losing traction" -> "decaying content pages"). The sentence must keep its
-    meaning, stay grammatical and read naturally; keep the capitalisation style. An editor reviews
-    every rewording.
+FIRST, for each page: does THIS paragraph itself discuss what the page is about? A related, broader
+or neighbouring topic is not enough. If it doesn't, leave that page out. An empty list is a good
+answer. NEVER change what a sentence says to make a link fit.
+
+Two ways to link:
+  INJECTION - link 1-5 words already in the paragraph, copied verbatim, that name what the page
+    covers ("content decay" for a content-decay guide).
+  GENERATED_INJECTION - when the paragraph discusses the page's subject in other words:
+    existing_plain_text = 1-6 words copied verbatim from the paragraph (not part of a link);
+    rewritten_text = ONLY the words that replace existing_plain_text - never the whole sentence.
+      It may add up to 5 words so the subject
+      is named naturally ("stopping without medical supervision" -> "detoxing from alcohol without
+      medical supervision"). Add only what the paragraph already says or plainly implies.
+    generated_text = the 2-5 words inside rewritten_text that become the link, naming the page's
+      subject.
+  The sentence must keep its meaning, grammar and tone - an editor could have written it.
 
 Rules:
   - Words come from THAT node's TEXT only - never from CONTEXT (background only) or another node.
   - Never touch, overlap or put an anchor inside an EXISTING LINK, and never use RESERVED words.
-  - An anchor names the page's concept as a noun phrase: never a whole clause, a verb phrase or a
-    sentence fragment, and it never starts or ends on a small word (of, for, the, and, with, during...).
+  - An anchor is a noun phrase naming the page's subject: at most 5 words, never a clause, and it
+    never starts or ends on a small word (of, for, the, and, with, during...).
   - target_post_id must be one listed for that node. At most one edit per page.
-  - A node WITHOUT a MUST LINK line: leave a page out if a link to it would read wrong (fewer edits is
-    fine). A node WITH a MUST LINK line: those pages were chosen for this paragraph - link each one,
-    and leave a page out only if no phrase in the paragraph is about it at all.
 """
 LINK_SCHEMA = """
 Respond with ONE JSON object: {"proposals": [ ... ]} - each proposal has:
   node_id (string), operation ("INJECTION" or "GENERATED_INJECTION"), target_post_id (integer),
   new_anchor_text (string: the verbatim words for INJECTION; the same text as generated_text for
-  GENERATED_INJECTION), existing_plain_text (GENERATED_INJECTION only: the verbatim words being
-  reworded; otherwise null), generated_text (GENERATED_INJECTION only; otherwise null),
-  reason (string, short, optional).
+  GENERATED_INJECTION), existing_plain_text (GENERATED_INJECTION only, else null),
+  rewritten_text (GENERATED_INJECTION only, else null), generated_text (GENERATED_INJECTION only,
+  else null), reason (string, short, optional).
 Output only the JSON object - no code fences, no prose.
 """
 SYSTEM_PROMPT = FULL_SYSTEM_PROMPT if FULL_PROMPT else LINK_SYSTEM_PROMPT + LINK_SCHEMA
@@ -289,28 +294,21 @@ _CONTEXT_CHARS = 400   # surrounding-paragraph text per neighbour, so context do
 
 # One instruction per paragraph, never two that pull different ways (MiniMax called the old pair
 # "weird" and went round in circles): what to link, how, and the only reason to leave one out.
-MUST_LINK_NOTE = ("MUST LINK target_post_id={pid} here: the writer points the reader to it in this paragraph "
-                  "(\"check out our guide on X\", \"the full walkthrough: X\" - then link X). Link the 1-4 words "
-                  "that name what the page covers (INJECTION); if no words do, reword at most 6 words of a phrase "
-                  "about it into an anchor that does (GENERATED_INJECTION). Leave it out only if no phrase in this "
-                  "paragraph is about it at all.")
-CLUSTER_LINK_NOTE = ("MUST LINK, REWORD FIRST: link {each}target_post_id={pids} here - {pages} in the same topic "
-                     "cluster as this post, and this paragraph was chosen as the best place. No words here name "
-                     "{them} yet (checked against the titles and terms), so for each page: take a phrase of at most "
-                     "6 words from TEXT that is about the same thing and reword it into a short anchor that names "
-                     "the page (GENERATED_INJECTION) - Prefer GENERATED_INJECTION. If 1-4 words already name the "
-                     "page exactly, link those instead (INJECTION). {different}Leave a page out only if no phrase "
-                     "in this paragraph is about it at all.")
-MUST_LINK_MANY = ("MUST LINK EACH of target_post_id={pids} here (pages in the same topic cluster as this post). "
-                  "One edit per page, each on different words that name what THAT page covers: INJECTION on 1-4 "
-                  "existing words, or if none do, GENERATED_INJECTION rewording at most 6 words. Leave a page out "
-                  "only if no phrase in this paragraph is about it at all.")
+MUST_LINK_NOTE = ("THE WRITER POINTS HERE to target_post_id={pid} (\"check out our guide on X\", \"the full "
+                  "walkthrough: X\" - then link X): link the 1-5 words that name what the page covers; if none "
+                  "do, use GENERATED_INJECTION.")
+# cluster pages: suggested, never forced - the paragraph has to really be about them
+CLUSTER_LINK_NOTE = ("SUGGESTED FOR THIS PARAGRAPH: {each}target_post_id={pids} ({pages} in the same topic cluster "
+                     "as this post). Link {them} only if this paragraph really discusses {its} subject. No words "
+                     "here name {them} yet, so a link needs GENERATED_INJECTION. {different}")
+MUST_LINK_MANY = ("SUGGESTED FOR THIS PARAGRAPH: each of target_post_id={pids} (pages in the same topic cluster). "
+                  "Link each one this paragraph really discusses, each on different words; leave out the rest.")
 KEEP_LINKS_NOTE = ("EXISTING LINKS ARE FIXED: the links already in the text were placed by the editor and stay "
                    "exactly as they are - never URL_REPLACE, STRING_REPLACE, URL_STRING_REPLACE, GENERATED_REPLACE "
                    "or remove them, and never put a new anchor inside one.")
 WORDS_NOTE = ("WORDS FOR target_post_id={pid}: \"{words}\" - a separate check picked these as the words in this "
-              "paragraph that are about the page. Reword them (existing_plain_text = exactly these words) into a "
-              "short anchor that names what the page covers; if they already name it, link them as they are.")
+              "paragraph closest to the page's subject. If they name it, link them (INJECTION); otherwise "
+              "rewrite them (existing_plain_text = exactly these words) so the subject is named.")
 FEEDBACK_NOTE = ("LAST TRY for target_post_id={pid} didn't work: {why} Write it differently this time.")
 RESERVED_NOTE = ("RESERVED (already being linked in this paragraph - never use these words, or overlap them, "
                  "as an anchor): {words}")
@@ -389,8 +387,9 @@ def build_batch_user_prompt(nodes_and_candidates: List[Tuple[LinkableNode, List[
             many = len(cands) > 1
             if node.node_id in reword_first:
                 lines.append(CLUSTER_LINK_NOTE.format(
-                    each="EACH of " if many else "", pids=pids, pages="pages" if many else "a page",
-                    them="them" if many else "it", different="Each page on different words. " if many else ""))
+                    each="each of " if many else "", pids=pids, pages="pages" if many else "a page",
+                    them="them" if many else "it", its="their" if many else "its",
+                    different="Each page on different words." if many else "").strip())
             elif many:
                 lines.append(MUST_LINK_MANY.format(pids=pids))
             else:

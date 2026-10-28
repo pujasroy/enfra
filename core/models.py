@@ -169,6 +169,12 @@ class LinkProposal(BaseModel):
     target_post_id: Optional[int] = None         # required for anything that sets a new href;
                                                   # left as None for REMOVE_LINK (no target)
     reason: str = ""                             # optional, useful for the review UI/logs
+    rewritten_text: Optional[str] = None         # GENERATED_INJECTION only, optional: what replaces
+                                                  # existing_plain_text in the sentence - it may add a
+                                                  # few words ("alcohol withdrawal" -> "withdrawal during
+                                                  # alcohol detox at home"); generated_text is the part
+                                                  # of it that becomes the link. None = the link IS the
+                                                  # replacement (the original shape).
 
 
 class ValidatedEdit(BaseModel):
@@ -194,3 +200,5 @@ class ValidatedEdit(BaseModel):
     new_href: Optional[str] = None            # None only for REMOVE_LINK
     requires_review: bool = False             # True for GENERATED_REPLACE / GENERATED_INJECTION
     reason: str = ""
+    replacement_text: Optional[str] = None    # GENERATED_INJECTION with a rewritten phrase: replaces
+                                              # match_anchor_text; new_anchor_text inside it is the link

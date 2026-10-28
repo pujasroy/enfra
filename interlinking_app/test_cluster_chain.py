@@ -15,6 +15,8 @@ import _paths  # noqa: E402,F401
 import jev_linker  # noqa: E402
 import pipeline  # noqa: E402
 import term_linker as tl  # noqa: E402
+
+tl.ABOUT_CHECK = False   # these tests drive MiniMax directly; the "is it about it?" gate has its own test
 import test_jev_pipeline as T  # noqa: E402
 from inventory import Inventory  # noqa: E402
 from jev_client import JevStats  # noqa: E402
@@ -25,9 +27,10 @@ PAGES = {3: ("n0", 0.90), 4: ("n2", 0.85), 5: ("n7", 0.88), 6: ("n7", 0.50)}
 
 
 class ChainTest(unittest.TestCase):
-    def run_post(self, minimax):
+    def run_post(self, minimax, related=True):
         wp = T.FakeWP(n_filler=0)
         wp.repair_links = False
+        wp.allow_related_line = related
 
         def fake_select(parsed, post_id, inv, site_key, force_node_ids=(), jev=None, site_anchors=None, **kw):
             stats, decisions = JevStats(), {}
@@ -92,6 +95,22 @@ class ChainTest(unittest.TestCase):
         rel = [e for e in res.applied_edits if e.operation == Operation.RELATED_LINE]
         self.assertEqual([(e.node_id, e.requires_review) for e in rel], [("n7", True)])
         self.assertTrue(res.safety_check_passed, res.safety_check_notes)
+
+    def test_a_related_line_carries_only_the_best_fit(self):
+        global PAGES
+        saved = PAGES
+        PAGES = {4: ("n2", 0.70), 5: ("n7", 0.88), 6: ("n7", 0.92)}   # two very close pages in one paragraph
+        try:
+            res, _ = self.run_post(lambda round_no, items, kw: [])
+        finally:
+            PAGES = saved
+        rel = [e for e in res.applied_edits if e.operation == Operation.RELATED_LINE]
+        self.assertEqual([e.new_href for e in rel], ["https://blog.example.com/post-6/"], "only the best Jev fit")
+        self.assertNotIn("post-5/", res.new_html)
+
+    def test_inbound_never_falls_back_to_a_related_line(self):
+        res, _ = self.run_post(lambda round_no, items, kw: [], related=False)
+        self.assertNotIn("Related:", res.new_html)
 
     def test_first_round_success_costs_one_round(self):
         def minimax(round_no, items, kw):

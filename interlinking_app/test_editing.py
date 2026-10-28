@@ -35,7 +35,46 @@ class PatcherTest(unittest.TestCase):
         self.assertIn('<a href="https://example.com/seo"><strong>SEO</strong> tools</a>', out)
         self.assertEqual((out.count("<strong>"), out.count("<a ")), (1, 1), "formatting kept, nothing duplicated")
 
-    def test_match_starting_inside_a_tag_is_refused(self):
+    def test_link_edge_inside_formatting_splits_the_tag(self):
+        tag = _tag("<p>Get <strong>a better deepfake</strong> detector today.</p>")
+        self.assertTrue(phrase_is_patchable(tag, "better deepfake detector"))
+        self.assertTrue(_wrap_first_occurrence_in_link(tag, "better deepfake detector", "https://e.com/d",
+                                                       "better deepfake detector"))
+        self.assertEqual(str(tag), '<p>Get <strong>a </strong><a href="https://e.com/d"><strong>better deepfake'
+                                   '</strong> detector</a> today.</p>')
+
+    def test_a_later_occurrence_is_used_when_the_first_is_linked(self):
+        tag = _tag('<p>The <a href="/x">deepfake detector</a> and a better deepfake detector too.</p>')
+        self.assertTrue(_wrap_first_occurrence_in_link(tag, "better deepfake detector", "/new",
+                                                       "better deepfake detector"))
+        self.assertIn('a <a href="/new">better deepfake detector</a> too', str(tag))
+
+    def test_two_new_links_on_overlapping_words_keep_the_word_link(self):
+        import pipeline
+        from types import SimpleNamespace as NS
+        from models import ValidatedEdit, Operation
+        parsed = NS(nodes=[NS(node_id="n10", text="Pick a better deepfake detector for onboarding.")])
+        gen = ValidatedEdit(node_id="n10", operation=Operation.GENERATED_INJECTION,
+                            match_anchor_text="a better deepfake detector", new_anchor_text="deepfake detection tools",
+                            new_href="/t")
+        word = ValidatedEdit(node_id="n10", operation=Operation.INJECTION, new_anchor_text="deepfake detector",
+                             new_href="/d")
+        other = ValidatedEdit(node_id="n10", operation=Operation.INJECTION, new_anchor_text="onboarding", new_href="/o")
+        kept, dropped = pipeline._resolve_overlaps([gen, word, other], parsed, [])
+        self.assertEqual([e.new_anchor_text for e in kept], ["deepfake detector", "onboarding"])
+        self.assertIn("overlap", dropped[0][1])
+
+    def test_text_inside_a_linked_card_or_caption_is_never_linked(self):
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup('<a href="/best-tools/"><figure><img src="x.png"><figcaption>Our Best Content '
+                             'Optimization Tools post, rewritten.</figcaption></figure></a>', "html.parser")
+        cap = soup.figcaption
+        self.assertFalse(phrase_is_patchable(cap, "Best Content Optimization Tools") and cap.find_parent("a") is None)
+        self.assertFalse(_wrap_first_occurrence_in_link(cap, "Best Content Optimization Tools", "/new/",
+                                                        "Best Content Optimization Tools"))
+        self.assertEqual(str(soup).count("<a "), 1, "no link inside a link")
+
+    def test_match_starting_mid_word_inside_a_tag_is_refused(self):
         html = "<p>Our <strong>SEO</strong> tools guide beginners well.</p>"
         tag = _tag(html)
         self.assertFalse(phrase_is_patchable(tag, "EO tools"))

@@ -18,6 +18,8 @@ import llm_proposer_minimax as mm  # noqa: E402
 REAL = mm.propose_edits_for_nodes_batch     # test_jev_pipeline swaps in a stub when it's imported
 import pipeline  # noqa: E402
 import term_linker as tl  # noqa: E402
+
+tl.ABOUT_CHECK = False   # these tests drive MiniMax directly; the "is it about it?" gate has its own test
 import test_jev_pipeline as T  # noqa: E402
 from inventory import Inventory  # noqa: E402
 from jev_client import JevStats  # noqa: E402
@@ -103,9 +105,9 @@ class CallTest(unittest.TestCase):
         n = LinkableNode(node_id="n1", text="Old pages slowly lose their search traffic.", tag_name="p")
         c = [Candidate(target_post_id=7, title="Content decay guide", url="https://s.com/decay/")]
         prompt = mm.build_batch_user_prompt([(n, c)], must_link={"n1"}, reword_first={"n1"})
-        self.assertEqual(prompt.count("MUST LINK"), 1)
-        self.assertNotIn("would read wrong", prompt.split("--- NODE n1 ---")[1])
-        self.assertIn("Leave a page out only if no phrase in this paragraph is about it at all", prompt)
+        self.assertEqual(prompt.count("SUGGESTED FOR THIS PARAGRAPH"), 1)
+        self.assertNotIn("MUST LINK", prompt, "never forced")
+        self.assertIn("only if this paragraph really discusses its subject", prompt)
 
     def test_jevs_words_and_retry_feedback_reach_minimax(self):
         n = LinkableNode(node_id="n1", text="Old pages slowly lose their search traffic.", tag_name="p")
@@ -117,7 +119,7 @@ class CallTest(unittest.TestCase):
         self.assertIn("LAST TRY for target_post_id=7 didn't work", prompt)
 
     def test_slim_prompt_only_adds_links(self):
-        self.assertIn("Two operations, nothing else", mm.SYSTEM_PROMPT)
+        self.assertIn("Two ways to link", mm.SYSTEM_PROMPT)
         for op in ("URL_REPLACE", "STRING_REPLACE", "GENERATED_REPLACE", "REMOVE_LINK"):
             self.assertNotIn(op, mm.SYSTEM_PROMPT)
 
@@ -125,7 +127,7 @@ class CallTest(unittest.TestCase):
 class RewordCheckTest(unittest.TestCase):
     PHRASE = "pages that lost rankings"
 
-    def _run(self, score):
+    def _run(self, score, rewritten=None, about=None):
         import jev_linker
         wp = T.FakeWP(n_filler=0)
         node = next(n for n in pipeline.parse_post(wp.posts[1]["content"]).nodes if self.PHRASE in n.text)
@@ -139,16 +141,20 @@ class RewordCheckTest(unittest.TestCase):
             out = []
             for n, c in items:
                 if self.PHRASE in n.text:
+                    calls.append(n.node_id)
                     out.append(LinkProposal(node_id=n.node_id, operation=Operation.GENERATED_INJECTION,
                                             existing_plain_text=self.PHRASE, generated_text="decaying content pages",
-                                            new_anchor_text="decaying content pages",
+                                            new_anchor_text="decaying content pages", rewritten_text=rewritten,
                                             target_post_id=c[0].target_post_id, reason="stub"))
                     out.append(LinkProposal(node_id=n.node_id, operation=Operation.URL_REPLACE,
                                             existing_anchor_text="x", existing_href="https://blog.example.com/x/",
                                             new_anchor_text="x", target_post_id=c[0].target_post_id))
             return out
-        saved = (pipeline.propose_edits_for_nodes_batch, tl.judge_rewordings, pipeline.select_targets)
-        seen = []
+        saved = (pipeline.propose_edits_for_nodes_batch, tl.judge_rewordings, pipeline.select_targets,
+                 tl.ABOUT_CHECK, tl.judge_about)
+        seen, calls = [], []
+        if about is not None:
+            tl.ABOUT_CHECK, tl.judge_about = True, (lambda jev, items, stage="anchors": [about] * len(items))
 
         def judge(jev, items, stage="anchors"):
             seen.extend(items)
@@ -157,7 +163,9 @@ class RewordCheckTest(unittest.TestCase):
         try:
             res = pipeline.refresh_internal_links(1, wp, dry_run=True, inventory=Inventory(f"reword_{score}"))
         finally:
-            pipeline.propose_edits_for_nodes_batch, tl.judge_rewordings, pipeline.select_targets = saved
+            (pipeline.propose_edits_for_nodes_batch, tl.judge_rewordings, pipeline.select_targets,
+             tl.ABOUT_CHECK, tl.judge_about) = saved
+        self.calls = calls
         return res, seen
 
     def test_jev_keeps_a_good_rewording(self):
@@ -170,6 +178,40 @@ class RewordCheckTest(unittest.TestCase):
         res, seen = self._run(0.2)
         self.assertNotIn("decaying content pages", res.new_html)
         self.assertTrue(any(r.startswith("Jev: rewording") for _, r in res.rejected))
+
+    def test_rewritten_phrase_links_only_its_anchor_part(self):
+        rw = "pages losing rankings to decaying content pages"
+        res, seen = self._run(0.9, rewritten=rw)
+        self.assertIn("pages losing rankings to <a ", res.new_html)
+        self.assertIn(">decaying content pages</a>", res.new_html)
+        self.assertEqual(seen[0][2], "pages losing rankings to [decaying content pages]", "Jev sees the link part")
+
+    def test_a_rewrite_that_adds_too_much_is_refused(self):
+        res, _ = self._run(0.9, rewritten="pages that lost rankings and so many other things to decaying content pages")
+        self.assertNotIn("decaying content pages", res.new_html)
+        self.assertTrue(any("adds" in r for _, r in res.rejected))
+
+    def test_paragraph_not_about_the_page_never_reaches_minimax(self):
+        res, _ = self._run(0.9, about=0.2)
+        self.assertEqual(self.calls, [], "MiniMax wasn't asked to force it in")
+        self.assertTrue(any("doesn't really discuss" in r for _, r in res.rejected))
+        res, _ = self._run(0.9, about=0.8)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_whole_sentence_sent_as_the_rewrite_is_cut_to_what_changed(self):
+        text = "If your next refresh needs a process instead, start small."
+        p = LinkProposal(node_id="n1", operation=Operation.GENERATED_INJECTION, existing_plain_text="process instead",
+                         generated_text="process with checks", new_anchor_text="process with checks", target_post_id=1,
+                         rewritten_text="If your next refresh needs a process with checks, start small.")
+        q = pipeline._trim_rewrite(p, text)
+        self.assertEqual((q.existing_plain_text, q.rewritten_text), ("process instead,", "process with checks,"))
+        text = "Diagnosing why a page is stuck means comparing it against the SERP."
+        p = p.model_copy(update={"existing_plain_text": "why a page is stuck", "generated_text": "SEO content refresh",
+                                 "new_anchor_text": "SEO content refresh",
+                                 "rewritten_text": "Diagnosing why a page is stuck through an SEO content refresh means "
+                                                   "comparing it against the SERP."})
+        q = pipeline._trim_rewrite(p, text)
+        self.assertEqual((q.existing_plain_text, q.rewritten_text), ("stuck", "stuck through an SEO content refresh"))
 
     def test_question_shape(self):
         class J:

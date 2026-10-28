@@ -220,6 +220,45 @@ def _strip_furniture(body) -> None:
             box.decompose()
 
 
+_FAQ_CLASS = re.compile(r"faq|accordion|question|toggle|collaps|expand|tab-title|disclosure", re.I)
+_ARROWS = re.compile(r"^[\s+\-\u2212\u2013\u203a\u00bb\u25bc\u25b2\u25b8\u2304\u2303\u2228\u2227xX\u00d7]*$")
+
+
+def _faq_questions_to_headings(body) -> None:
+    """FAQ / accordion questions are often <button>s (the answer opens when it's clicked). Buttons
+    are removed as page furniture, which took the questions with them and left only the answers.
+    A button that opens an answer becomes an <h3> with the question's text (arrow icons dropped);
+    other buttons (menus, table-of-contents jumps, "copy") are still removed."""
+    for b in list(body.find_all("button")):
+        if getattr(b, "decomposed", False) or b.attrs is None:
+            continue
+        for x in b.find_all(["svg", "img", "i"]):
+            x.decompose()
+        for x in b.find_all("span"):
+            if _ARROWS.match(x.get_text()):
+                x.decompose()
+        text = b.get_text(" ", strip=True)
+        if len(text.split()) < 3:
+            continue
+        marks = " ".join(b.get("class", []) or []) + " " + (b.get("id") or "")
+        for anc in (b.parent, getattr(b.parent, "parent", None)):
+            if anc is not None and getattr(anc, "attrs", None) is not None:
+                marks += " " + " ".join(anc.get("class", []) or [])
+        nxt = b.find_next_sibling(True)
+        opens = (b.get("aria-controls") or b.get("aria-expanded") is not None or b.get("data-target")
+                 or b.get("data-bs-target") or b.get("data-toggle") or b.get("data-bs-toggle"))
+        answer_next = nxt is not None and nxt.name in ("div", "section", "dd", "p") and len(nxt.get_text(" ", strip=True).split()) >= 5
+        if (_FAQ_CLASS.search(marks) or opens) and answer_next or (text.endswith("?") and answer_next):
+            h = body.new_tag("h3") if hasattr(body, "new_tag") else None
+            if h is None:
+                root = body
+                while getattr(root, "parent", None) is not None:
+                    root = root.parent
+                h = root.new_tag("h3")
+            h.string = text
+            b.replace_with(h)
+
+
 def article_body(soup: BeautifulSoup, selector: Optional[str] = None):
     """
     The post body. With no selector: among the usual CMS containers, the most
@@ -237,6 +276,7 @@ def article_body(soup: BeautifulSoup, selector: Optional[str] = None):
             body = soup.find("article") or soup.find("main") or soup.body
     if body is None:
         return None
+    _faq_questions_to_headings(body)
     for t in body.find_all(["nav", "aside", "footer", "form", "script", "style", "noscript", "iframe", "button"]):
         t.decompose()
     for t in list(body.find_all(True)):
@@ -330,19 +370,35 @@ def _same_site(a: str, b: str) -> bool:
     return strip(urlparse(a).netloc) == strip(urlparse(b).netloc)
 
 
+def _base_domain(u: str) -> str:
+    """example.com for https://blog.example.com/x - staging / blog subdomains count as the same site."""
+    host = (urlparse(u).netloc or u).lower().split(":")[0]
+    parts = [p for p in host.split(".") if p]
+    two_level = len(parts) >= 3 and parts[-2] in ("co", "com", "org", "net", "gov", "ac", "edu") and len(parts[-1]) == 2
+    return ".".join(parts[-3:] if two_level else parts[-2:])
+
+
 def detect_page(html: str, page_url: str = "", domain: str = "") -> Dict:
     """The post's URL, title, meta and article body. domain: the site it is (or will be) published on."""
     soup = BeautifulSoup(html, "html.parser")
     canon = soup.find("link", rel=lambda v: v and "canonical" in (v if isinstance(v, list) else [v]))
     url = (page_url or (canon.get("href") if canon else "") or _meta(soup, property="og:url")).strip()
+    url_from = "given" if page_url else "page" if url else ""
     title = (_meta(soup, property="og:title") or
              (soup.find("h1").get_text(" ", strip=True) if soup.find("h1") else "") or
              (soup.title.get_text(strip=True) if soup.title else url))
     title = re.split(r"\s+[|–—-]\s+[^|–—-]+$", title)[0].strip()
     root = site_root(domain)
+    if root and url_from == "page" and urlparse(url).netloc and _base_domain(url) != _base_domain(root):
+        # the HTML says it's another site's post: the domain box is most likely left over from a
+        # previous run (refreshing it against the wrong site gives nothing useful)
+        raise ValueError(f"This HTML is a page from {urlparse(url).netloc} (its canonical link), but the site box "
+                         f"says {urlparse(root).netloc}. Clear the site box, or set it to "
+                         f"{re.sub(r'^www[.]', '', urlparse(url).netloc)}, and run it again.")
     if root and (not url or not urlparse(url).netloc or not _same_site(url, root)):
         # an unpublished draft, or HTML saved from elsewhere: give it an address on the site
         url = f"{root}/{re.sub(r'[^a-z0-9]+', '-', (title or 'new-post').lower()).strip('-')[:80] or 'new-post'}/"
+        url_from = "made up"
     if not url or not urlparse(url).netloc:
         raise ValueError("Couldn't tell which site this page is from. Enter the site's domain "
                          "(the HTML has no canonical link or og:url).")
@@ -350,10 +406,11 @@ def detect_page(html: str, page_url: str = "", domain: str = "") -> Dict:
     if body is None or len(body.get_text(" ", strip=True)) < 200:
         # a bare content fragment (no <article>/<main>): use all of it, minus page furniture
         body = BeautifulSoup(html, "html.parser")
+        _faq_questions_to_headings(body)
         for t in body.find_all(["nav", "aside", "footer", "header", "form", "script", "style", "noscript",
                                 "iframe", "button"]):
             t.decompose()
-    return {"url": url, "title": title, "meta": _meta(soup, name="description"),
+    return {"url": url, "url_from": url_from, "title": title, "meta": _meta(soup, name="description"),
             "body_html": body.decode_contents() if hasattr(body, "decode_contents") else str(body)}
 
 

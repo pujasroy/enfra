@@ -38,6 +38,7 @@ MAIN NAMES
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -65,7 +66,18 @@ MAPS_DIR = os.environ.get("MAPS_DIR", data_dir.path("maps"))
 MAP_MAX_PAGES = int(os.environ.get("MAP_MAX_PAGES", "6000"))
 MAX_PAGES_TO_FETCH = int(os.environ.get("MAX_PAGES_TO_FETCH", "1500"))
 MAX_SUBTOPICS = 120
-NAMING_SAMPLE = 1500
+NAMING_SAMPLE = 1500          # (the old one-shot naming; the offline demo still uses it)
+# Naming in small steps, so no single MiniMax answer is big enough to think itself out of output
+# room (M3 thinks before it writes - 1,500 titles in one request ran out at ~124,000 characters):
+#   1 broad topics from a sample of NAMING_BROAD_SAMPLE titles
+#   2 Jev sorts every page into a broad topic
+#   3 each broad topic's subtopics from that topic's own titles (NAMING_SUB_SAMPLE at most),
+#     NAMING_PARALLEL at a time; a broad topic MiniMax can't name keeps one subtopic of its own name
+NAMING_BROAD_SAMPLE = int(os.environ.get("NAMING_BROAD_SAMPLE", "400"))
+NAMING_SUB_SAMPLE = int(os.environ.get("NAMING_SUB_SAMPLE", "250"))
+NAMING_PARALLEL = int(os.environ.get("NAMING_PARALLEL", "4"))
+NAMING_DEADLINE = float(os.environ.get("NAMING_DEADLINE", "240"))        # seconds per answer, then retry
+NAMING_MAX_TOKENS = int(os.environ.get("NAMING_MAX_TOKENS", "60000"))    # room to think AND write
 SECOND_BROAD = 0.30      # a page also joins its 2nd broad topic at this Choice probability
 SUB_KEEP = 0.25          # ... and each subtopic at this probability (the top one always)
 REQUEST_TOKENS = int(os.environ.get("TOPIC_REQUEST_TOKENS", "9000"))
@@ -290,6 +302,101 @@ Rules:
 - Use the site's own wording for its subjects."""
 
 
+BROAD_SYSTEM = """You name a website's main subject areas, for organising its pages into topical clusters.
+Return JSON only: {"broad": [{"name": "...", "about": "..."}]}
+Rules:
+- 4-15 broad topics: the site's main subject areas, covering every page about a real subject.
+- Name subjects, never page formats: not "Guides", "Templates", "Comparisons", "Tools list".
+- "about" is one short line saying what belongs in it.
+- Company, legal, login, careers and pricing pages need no topic.
+- Use the site's own wording for its subjects.
+Keep your reasoning short: a quick plan, then the JSON."""
+
+SUB_SYSTEM = """You split one subject area of a website into subtopics, for internal linking.
+Return JSON only: {"subtopics": [{"name": "...", "about": "...", "not_for": "..."}]}
+Rules:
+- Subtopics are narrower subjects a reader would search for, e.g. "Content refresh",
+  "Content briefs", "Keyword clustering" - specific enough that each covers roughly 2-15 pages.
+- Name subjects, never page formats: not "Guides", "Templates", "Comparisons", "Tools list".
+- "about" is one short line saying what belongs in the subtopic.
+- "not_for" is one short line naming what belongs in a neighbouring subtopic instead, to keep
+  similar subtopics apart (e.g. Content refresh: "not_for": "writing new posts (Content briefs)").
+- Every page listed should fit at least one subtopic.
+- Use the site's own wording for its subjects.
+Keep your reasoning short: a quick plan, then the JSON."""
+
+
+def _title_line(p) -> str:
+    kind = page_types.label(p["type"])
+    return ((f"[{kind}] " if kind else "") + p["title"] + (f" — {p['meta'][:200]}" if p["meta"] else ""))[:160]
+
+
+def name_broads(job: MapJob, host: str, pages: List[Dict]) -> List[Dict]:
+    """Step 1: the site's broad topics, from a sample of its titles. [{"name", "about"}]"""
+    import llm_proposer_minimax as mm
+    rows = [p for p in pages if p["type"] not in SKIP_TYPES and p["title"]]
+    random.Random(7).shuffle(rows)
+    rows = rows[:NAMING_BROAD_SAMPLE]
+    job.set("naming", f"Naming the site's broad topics (MiniMax reads {len(rows):,} page titles)...")
+    data = _stream_minimax(mm, f"Website: {host}\n\nPage titles (a sample):\n"
+                           + "\n".join(f"- {_title_line(p)}" for p in rows),
+                           job, system=BROAD_SYSTEM, key="broad", what="naming the broad topics")
+    out, seen = [], set()
+    for b in data.get("broad", []):
+        name = (b.get("name") or "").strip() if isinstance(b, dict) else ""
+        if name and name.lower() not in seen:
+            seen.add(name.lower())
+            out.append({"name": name, "about": (b.get("about") or "").strip()})
+    if not out:
+        raise ValueError("MiniMax didn't return any broad topics - try again.")
+    return out[:15]
+
+
+def name_subtopics(job: MapJob, host: str, pages: List[Dict], broads: List[Dict],
+                   members: Dict[int, List[int]]) -> List[Dict]:
+    """Step 3: each broad topic's subtopics from its own pages' titles, several broad topics at once.
+    members: {broad index: page indexes mainly about it}. Returns flat [{"broad", "name", "about", "not_for"}]."""
+    import llm_proposer_minimax as mm
+    sizes = {bi: len(ix) for bi, ix in members.items() if ix}
+    total = sum(sizes.values()) or 1
+    budget = max(8, min(MAX_SUBTOPICS, round(total / 6)))
+    caps = {bi: max(1, min(25, round(budget * n / total))) for bi, n in sizes.items()}
+    job.set("naming", f"Naming the subtopics of {len(sizes)} broad topics, {NAMING_PARALLEL} at a time (MiniMax)...")
+    done = {"n": 0}
+
+    def one(bi):
+        b = broads[bi]
+        rows = [pages[i] for i in members[bi]]
+        random.Random(bi).shuffle(rows)
+        rows = rows[:NAMING_SUB_SAMPLE]
+        prompt = (f"Website: {host}\nSubject area: {b['name']}" + (f" - {b['about']}" if b["about"] else "")
+                  + f"\nUse at most {caps[bi]} subtopics (a hard limit).\n\nPage titles in this subject area:\n"
+                  + "\n".join(f"- {_title_line(p)}" for p in rows))
+        try:
+            data = _stream_minimax(mm, prompt, job, attempts=2, system=SUB_SYSTEM, key="subtopics",
+                                   what=f"naming the subtopics of {b['name']}", quiet_stage=True)
+            subs = [s for s in data.get("subtopics", []) if isinstance(s, dict) and (s.get("name") or "").strip()]
+        except ValueError as exc:         # this broad topic only: it keeps one subtopic of its own name
+            job.log(f"{b['name']}: no subtopics from MiniMax ({str(exc)[:160]}) - using one subtopic for it")
+            subs = []
+        if not subs:
+            subs = [{"name": b["name"], "about": b["about"], "not_for": ""}]
+        done["n"] += 1
+        job.stage = f"Naming subtopics: {done['n']} / {len(sizes)} broad topics"
+        seen, out = set(), []
+        for s_ in subs[:caps[bi]]:
+            name = s_["name"].strip()
+            if name.lower() not in seen:
+                seen.add(name.lower())
+                out.append({"broad": b["name"], "name": name, "about": (s_.get("about") or "").strip(),
+                            "not_for": (s_.get("not_for") or "").strip()})
+        return out
+
+    with ThreadPoolExecutor(max(1, NAMING_PARALLEL)) as ex:
+        groups = list(ex.map(one, sorted(sizes)))
+    return [t for g in groups for t in g]
+
+
 def _flat(data):
     return [{"broad": b["name"].strip(), "name": s["name"].strip(), "about": (s.get("about") or "").strip(),
              "not_for": (s.get("not_for") or "").strip()}
@@ -324,7 +431,7 @@ def _json_in(text: str, key: str) -> Optional[Dict]:
 
 
 def _stream_minimax(mm, prompt: str, job: MapJob, attempts: int = 3, system: str = None,
-                    key: str = "topics", what: str = "naming the topics") -> Dict:
+                    key: str = "topics", what: str = "naming the topics", quiet_stage: bool = False) -> Dict:
     """
     One MiniMax answer, streamed, parsed as a JSON object holding `key`. MiniMax thinks before
     it writes, and a long topic list can take minutes: a plain request is cut off after the
@@ -333,30 +440,42 @@ def _stream_minimax(mm, prompt: str, job: MapJob, attempts: int = 3, system: str
     thinking: the JSON is looked for in both, and a try without an answer is repeated (the
     retry asks for less thinking).
     """
-    client = mm._get_client().with_options(timeout=900.0)
+    client = mm._get_client().with_options(timeout=180.0)   # nothing received for 3 minutes = stalled
     problem = ""
     for attempt in range(1, attempts + 1):
         t0, reasoning, out, finish = time.time(), [], [], None
         extra = {"extra_body": {"reasoning_effort": "low"}} if attempt == 2 else {}
         try:
-            stream = client.chat.completions.create(
-                model=mm.MINIMAX_MODEL, temperature=0.1, max_tokens=mm._MAX_OUTPUT_TOKENS, stream=True,
-                messages=[{"role": "system", "content": system or NAMING_SYSTEM}, {"role": "user", "content": prompt}],
-                **extra)
-            for chunk in stream:
-                if not chunk.choices:
-                    continue
-                c = chunk.choices[0]
-                finish = getattr(c, "finish_reason", None) or finish
-                d = c.delta
-                r = getattr(d, "reasoning_content", None) or ""
-                if r:
-                    reasoning.append(r)
-                if d.content:
-                    out.append(d.content)
-                written = sum(len(x) for x in out)
-                job.stage = (f"MiniMax is {what}: {round(time.time() - t0)}s, "
-                             + (f"{written:,} characters written" if written > 200 or not reasoning else "thinking"))
+            with getattr(mm, "_SLOT", None) or contextlib.nullcontext():   # the server-wide MiniMax limit
+                t0 = time.time()
+                stream = client.chat.completions.create(
+                    model=mm.MINIMAX_MODEL, temperature=0.1, max_tokens=max(NAMING_MAX_TOKENS, mm._MAX_OUTPUT_TOKENS),
+                    stream=True,
+                    messages=[{"role": "system", "content": system or NAMING_SYSTEM}, {"role": "user", "content": prompt}],
+                    **extra)
+                too_long = False
+                for chunk in stream:
+                    if time.time() - t0 > NAMING_DEADLINE:     # thinking in circles: stop and ask again
+                        too_long = True
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+                        break
+                    if not chunk.choices:
+                        continue
+                    c = chunk.choices[0]
+                    finish = getattr(c, "finish_reason", None) or finish
+                    d = c.delta
+                    r = getattr(d, "reasoning_content", None) or ""
+                    if r:
+                        reasoning.append(r)
+                    if d.content:
+                        out.append(d.content)
+                    written = sum(len(x) for x in out)
+                    if not quiet_stage:
+                        job.stage = (f"MiniMax is {what}: {round(time.time() - t0)}s, "
+                                     + (f"{written:,} characters written" if written > 200 or not reasoning else "thinking"))
         except Exception as exc:          # dropped connection, 5xx, rate limit: start that answer again
             problem = f"{type(exc).__name__}: {str(exc)[:160]}"
             job.log(f"MiniMax answer interrupted ({problem}), retry {attempt}/{attempts}")
@@ -368,6 +487,9 @@ def _stream_minimax(mm, prompt: str, job: MapJob, attempts: int = 3, system: str
             return data
         problem = (f"its answer had no JSON (finish_reason={finish}, {len(content):,} characters of answer, "
                    f"{len(thought):,} of thinking; it began: {content.strip()[:160]!r})")
+        if too_long:
+            problem = (f"no answer within {NAMING_DEADLINE:.0f}s ({len(content):,} characters so far, mostly "
+                       "thinking)")
         job.log(f"MiniMax answered without the list - {problem}; retry {attempt}/{attempts}")
         time.sleep(3)
     raise ValueError(f"MiniMax ({mm.MINIMAX_MODEL}) didn't return the list while {what}: {problem}. "
@@ -412,12 +534,21 @@ def sort_pages(job: MapJob, host: str, pages: List[Dict], broads: List[str], top
     by_broad = defaultdict(list)
     for i, t in enumerate(topics):
         by_broad[t["broad"]].append(i)
+    covers = {b: [topics[t]["name"] for t in by_broad[b]][:8] for b in broads}
+    queue = sort_into_broads(job, host, pages, broads, {b: {"covers": covers[b]} for b in broads}, jev)
+    sort_into_subtopics(job, host, pages, broads, topics, queue, jev)
+
+
+def sort_into_broads(job: MapJob, host: str, pages: List[Dict], broads: List[str], extra: Dict[str, Dict], jev):
+    """Jev sorts every page into a broad topic (its 2nd best too, if close). Sets page['b'] and
+    clears page['s']. Returns {broad index: [(page index, primary?)]}. extra: {broad: what Jev
+    is told about it - "covers" (its subtopics) or "about"}."""
     todo = [i for i, p in enumerate(pages) if p["type"] not in SKIP_TYPES and p["title"]]
     for p in pages:
         p["b"], p["s"] = [], []
     job.set("sorting", f"Sorting {len(todo):,} pages into the {len(broads)} broad topics (Jev)...")
     state = {"website": host,
-             "subjects": {f"b{i}": {"subject": b, "covers": [topics[t]["name"] for t in by_broad[b]][:8]}
+             "subjects": {f"b{i}": {"subject": b, **{k: v for k, v in (extra.get(b) or {}).items() if v}}
                           for i, b in enumerate(broads)}}
     crit = {f"b{i}": b for i, b in enumerate(broads)}
     crit["none"] = "None of these (company, legal, login or pricing page, or another subject)"
@@ -438,6 +569,15 @@ def sort_pages(job: MapJob, host: str, pages: List[Dict], broads: List[str], top
                 bi = int(c[1:])
                 pages[i]["b"].append(bi)
                 queue[bi].append((i, rank == 0))
+    return queue
+
+
+def sort_into_subtopics(job: MapJob, host: str, pages: List[Dict], broads: List[str], topics: List[Dict],
+                        queue, jev) -> None:
+    """Jev sorts each broad topic's pages into its subtopics. Sets page['s']."""
+    by_broad = defaultdict(list)
+    for i, t in enumerate(topics):
+        by_broad[t["broad"]].append(i)
     job.set("sorting", f"Sorting pages into subtopics, one broad topic at a time ({len(topics)} subtopics)...")
     for n, (bi, items) in enumerate(sorted(queue.items())):
         subs = by_broad[broads[bi]]
@@ -477,11 +617,26 @@ def build_map(job: MapJob, site: str, sitemap_url: str, find_sitemaps: Callable)
 
 def build_from_pages(job: MapJob, host: str, site: str, pages: List[Dict], sitemaps: List[str], t0=None) -> Dict:
     t0 = t0 or time.time()
-    topics = name_topics(job, host, pages)
-    broads = list(dict.fromkeys(t["broad"] for t in topics))
     jev = _jev()
     try:
-        sort_pages(job, host, pages, broads, topics, jev)
+        if MOCK:                                   # offline demo: made-up topics in one go
+            topics = name_topics(job, host, pages)
+            broads = list(dict.fromkeys(t["broad"] for t in topics))
+            sort_pages(job, host, pages, broads, topics, jev)
+        else:                                      # small steps: no MiniMax answer too big to finish
+            named = name_broads(job, host, pages)
+            broads = [b["name"] for b in named]
+            queue = sort_into_broads(job, host, pages, broads, {b["name"]: {"about": b["about"]} for b in named}, jev)
+            members = {bi: [i for i, primary in items if primary] for bi, items in queue.items()}
+            topics = name_subtopics(job, host, pages, named, members)
+            used = list(dict.fromkeys(t["broad"] for t in topics))
+            if len(used) < len(broads):            # a broad topic no page went to: drop it, renumber
+                keep = {broads.index(b): k for k, b in enumerate(used)}
+                queue = {keep[bi]: items for bi, items in queue.items() if bi in keep}
+                for p in pages:
+                    p["b"] = [keep[b] for b in p["b"] if b in keep]
+                broads = used
+            sort_into_subtopics(job, host, pages, broads, topics, queue, jev)
     finally:
         jev.close()
     bidx = {b: i for i, b in enumerate(broads)}

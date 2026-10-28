@@ -73,13 +73,13 @@ class KeepEditorLinksTest(unittest.TestCase):
         n = LinkableNode(node_id="n1", text="Many people pair medication with structured care.", tag_name="p")
         c = [Candidate(target_post_id=7, title="Intensive Outpatient Program", url="https://s.com/iop/")]
         prompt = build_batch_user_prompt([(n, c)], must_link={"n1"}, reword_first={"n1"}, keep_links=True)
-        self.assertIn("REWORD FIRST", prompt)
-        self.assertIn("Prefer GENERATED_INJECTION", prompt)
+        self.assertIn("SUGGESTED FOR THIS PARAGRAPH", prompt)
+        self.assertIn("a link needs GENERATED_INJECTION", prompt)
         import llm_proposer_minimax as mm
         self.assertIn("Never touch, overlap or put an anchor inside an EXISTING LINK", mm.SYSTEM_PROMPT)
         self.assertNotIn("URL_REPLACE", mm.SYSTEM_PROMPT, "the slim prompt only knows how to add links")
         plain = build_batch_user_prompt([(n, c)], must_link={"n1"})
-        self.assertNotIn("REWORD FIRST", plain)          # a "check out our guide on X" paragraph: link X as written
+        self.assertNotIn("SUGGESTED FOR THIS PARAGRAPH", plain)          # a "check out our guide on X" paragraph: link X as written
         self.assertNotIn("EXISTING LINKS ARE FIXED", plain)
 
     def test_validator_has_no_per_paragraph_cap(self):

@@ -195,6 +195,27 @@
         </div>
       </section>
     </section>
+
+    <!-- Part 3: links INTO the new post from older posts -->
+    <section class="inbound-part" id="inbound" aria-labelledby="inbound-h" hidden>
+      <div class="part-head">
+        <h2 id="inbound-h"><span class="part-no">3</span> Older posts that should link to this one</h2>
+        <p class="part-sub" id="inbound-sub">Finding them…</p>
+        <div class="legend"><span><i class="sw sw-new"></i> The new post's link, added to the older post</span></div>
+      </div>
+      <div class="inbound-wait" id="inbound-wait"><div class="spinner" aria-hidden="true"></div>
+        <p>Ranking the site's older posts and placing the new post's link in each</p></div>
+      <div class="inbound-grid" id="inbound-grid" hidden>
+        <ul class="cluster-list inbound-list" id="inbound-list" aria-label="Older posts"></ul>
+        <div class="inbound-detail" id="inbound-detail">
+          <p class="hint">Pick a post on the left to see exactly where the new post's link goes in it.</p>
+        </div>
+      </div>
+      <details class="cluster-more inbound-more" id="inbound-more" hidden>
+        <summary id="inbound-more-summary">Also related, not suggested</summary>
+        <ul class="cluster-list" id="inbound-considered"></ul>
+      </details>
+    </section>
   </div>
 
   <script src="/static/d3.min.js"></script>

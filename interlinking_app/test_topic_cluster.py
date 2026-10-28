@@ -31,6 +31,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cluster_linker as cl         # noqa: E402
 import jev_linker as jl             # noqa: E402
 import term_linker as tl            # noqa: E402
+
+tl.ABOUT_CHECK = False   # these tests drive MiniMax directly; the "is it about it?" gate has its own test
 import topic_engine as tg           # noqa: E402
 import topic_maps as tm             # noqa: E402
 from inventory import Page          # noqa: E402
@@ -370,16 +372,16 @@ class MustLinkPromptTest(unittest.TestCase):
         n1, n2 = node("n1", "Refreshing old posts keeps them ranking."), node("n2", "Other text here.")
         c = [Candidate(target_post_id=3, title="Content refresh checklist", url=f"{B}/p3/")]
         prompt = build_batch_user_prompt([(n1, c), (n2, c)], must_link={"n1"})
-        self.assertEqual(prompt.count("MUST LINK"), 1)
+        self.assertEqual(prompt.count("THE WRITER POINTS HERE"), 1)
         self.assertIn("target_post_id=3", prompt.split("--- NODE n1 ---")[1].split("--- NODE n2 ---")[0])
-        self.assertNotIn("MUST LINK", build_batch_user_prompt([(n1, c)]), "unchanged without it")
+        self.assertNotIn("THE WRITER POINTS HERE", build_batch_user_prompt([(n1, c)]), "unchanged without it")
 
     def test_several_pages_and_reserved_words(self):
         n1 = node("n1", "Refreshing old posts keeps them ranking as content decays.")
         c = [Candidate(target_post_id=3, title="Content refresh checklist", url=f"{B}/p3/"),
              Candidate(target_post_id=4, title="Content decay explained", url=f"{B}/p4/")]
         prompt = build_batch_user_prompt([(n1, c)], must_link={"n1"}, reserved={"n1": ["old posts"]})
-        self.assertIn("EACH of target_post_id=3, 4", prompt)
+        self.assertIn("each of target_post_id=3, 4", prompt)
         self.assertIn('RESERVED', prompt)
         self.assertIn('"old posts"', prompt)
 

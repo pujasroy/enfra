@@ -365,18 +365,23 @@ main functions.
 | `CLUSTER_LINKS` | 1 | hub-and-spoke links (with `TOPIC_PIPELINE=1`) |
 | `CLUSTER_BROAD_MIN` | 0.60 | fit a same-broad-topic page (another subtopic) needs; every page of the post's own subtopic is aimed for regardless |
 | `CLUSTER_WORDS_PER_LINK` | 50 | cap for huge clusters only: 1 cluster link per this many words of the post (min 3); cluster links don't count toward `LINK_CEILING` |
+| `INBOUND` / `INBOUND_TOP` / `INBOUND_MIN` | 1 / 10 / 0.50 | part 3: older posts that should link to the new one - Jev scores every other post in the new post's subtopic against it; the top 10 scoring at least 0.50 are suggested, best first. Each gets the link through the normal pipeline (Jev picks the paragraph and words, MiniMax rewords when needed), its own links untouched (`interlinking_app/inbound.py`) |
+| `INBOUND_COMMON_SHARE` | 0.30 | inbound anchors must name what sets the new post apart: a title word at least this share of the subtopic's titles have ("deepfake" in a deepfake cluster) doesn't count. Words that don't name it are reworded by MiniMax (2 tries, Jev checks each); if none works the older post is "not linked". Each run saves `inbound.json` |
+| `NAMING_BROAD_SAMPLE` / `NAMING_SUB_SAMPLE` / `NAMING_PARALLEL` / `NAMING_DEADLINE` | 400 / 250 / 4 / 240 | building a map: MiniMax names the broad topics from a sample of titles, Jev sorts every page into them, then MiniMax names each broad topic's subtopics from its own titles (4 at a time) - no single answer is big enough to run out of room; a broad topic it can't name keeps one subtopic of its own name |
 | `MAX_RUNS` | 2 | refreshes running at once on the server; more wait their turn and see their place in the queue (each run's log shows only its own lines) |
 | `KEEP_EDITOR_LINKS` | 1 | web app: the editor's internal links stay (before and after), never repaired or linked twice; 0 = the old test mode (removed first) |
 | `EDITOR_REVIEW` | 1 | Jev re-checks every editor link; it moves to another page only when that page fits the editor's words clearly better |
 | `EDITOR_SWAP_MIN` / `EDITOR_SWAP_MARGIN` | 0.75 / 0.20 | how sure, and how much better than the editor's page, the new page must be (Jev's Choice must pick it too); always marked for review |
 | `ANCHOR_CHECK` | 1 | Jev picks how many words each anchor covers (the matched words, or up to `ANCHOR_SHIFT`=3 words wider / narrower, same sentence) |
 | `REWORD_CHECK` / `REWORD_KEEP` | 1 / 0.60 | Jev checks every MiniMax rewording (names the page, sentence still reads right) and drops it below this score |
+| `ABOUT_CHECK` / `ABOUT_KEEP` | 1 / 0.50 | before MiniMax is asked to link a page in a paragraph, Jev checks the paragraph really discusses the page's subject (not just a related topic); below this it isn't asked - forcing those made MiniMax change what sentences say. Paragraphs where the writer points to a page ("check out our guide on X") skip it |
+| `MINIMAX_MAX_OUTPUT_TOKENS` | 16000 | MiniMax's output budget per request (its thinking counts). MiniMax suggests, never forced: it links a page only if the paragraph discusses it, on 1-5 existing words or a rewritten phrase (up to 5 words added) whose 2-5 word part is the link |
 | `MINIMAX_PARALLEL` | 4 | MiniMax requests at once - one paragraph each (`MINIMAX_PARAGRAPHS_PER_REQUEST`, default 1); a failure only costs that paragraph |
-| `MINIMAX_TIMEOUT` | 300 | seconds without any streamed data before a request counts as stalled (then retried with less thinking) |
+| `MINIMAX_TIMEOUT` | 300 | seconds without any streamed data before a request counts as stalled |
 | `MINIMAX_PROMPT` | slim | `slim`: MiniMax only adds links (INJECTION / GENERATED_INJECTION) on Jev's page; `full`: the old six-operation prompt |
 | `CLUSTER_PHRASE_DIRECT` | 0.60 | Jev picks the words for each cluster page in its paragraph; at this fit they are linked as they are (no MiniMax) |
 | `CLUSTER_RETRY` | 1 | a cluster page MiniMax didn't link gets two quick rounds: the same words with the reason it failed, then Jev's runner-up paragraph (`MINIMAX_RETRY_DEADLINE`=60s, one try each) |
-| `CLUSTER_RELATED_LINE` / `CLUSTER_RELATED_MIN` / `CLUSTER_RELATED_MAX` | 1 / 0.80 / 3 | the safety net: a cluster page at least this related that is still unlinked gets a "Related: <link>" line after its paragraph (always reviewed), at most 3 per post |
+| `CLUSTER_RELATED_LINE` / `CLUSTER_RELATED_MIN` / `CLUSTER_RELATED_MAX` | 1 / 0.80 / 3 | the safety net: a cluster page at least this related that is still unlinked gets a "Related: <link>" line after its paragraph (always reviewed) - one page per line, the best Jev fit for that paragraph; at most 3 lines per post |
 | `JEV_MOCK` | 0 | 1 = offline fake Jev (free, meaningless) |
 | `MAX_ANCHOR_WORDS` / `MAX_REWORD_WORDS` | 5 / 6 | MiniMax anchor limits |
 

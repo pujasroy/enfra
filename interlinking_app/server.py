@@ -79,6 +79,8 @@ import topic_maps as tm                           # noqa: E402
 topic_engine.ON = os.environ.get("TOPIC_PIPELINE", "1") == "1"   # whatever imported topic_engine first
 import page_types                                 # noqa: E402
 import pipeline                                   # noqa: E402
+import inbound                                    # noqa: E402
+import jev_linker                                 # noqa: E402
 import sitemap_source                             # noqa: E402
 from render_report import _ADDED_STYLE, _anchor_set, _highlight  # noqa: E402
 
@@ -289,6 +291,7 @@ def save_run(job: Job):
       report_web.json     the engine's full output (edits, Jev scores per term, cost)
       report_web.html     before / after side by side, every edit with its reason
       log.txt             the progress lines shown while it ran
+      inbound.json        part 3: each older post - Jev's score, paragraph and words, how it was linked or why not
     Score it later:  python3 run_case.py ../runs/<folder> --compare web
     """
     s = job.saved
@@ -326,6 +329,14 @@ def save_run(job: Job):
                         "summary": job.result.get("summary", {})}, fh, indent=1)
         from render_report import render_html_report
         render_html_report(res, case.get("title", ""), f"WEB RUN {name}", os.path.join(d, "report_web.html"))
+    ib = (job.result or {}).get("inbound")
+    if isinstance(ib, dict) and ib.get("sources") is not None:
+        # every older post: its score, the paragraph and words Jev picked, how it was linked or why not
+        drop = {"before_html", "after_html", "after_html_clean"}
+        with open(os.path.join(d, "inbound.json"), "w", encoding="utf-8") as fh:
+            _json.dump({**{k: v for k, v in ib.items() if k != "sources"},
+                        "sources": [{k: v for k, v in src.items() if k not in drop} for src in ib["sources"]]},
+                       fh, indent=1)
     with open(os.path.join(d, "case.json"), "w", encoding="utf-8") as fh:
         _json.dump(case, fh, indent=1)
     job.result["saved_to"] = os.path.relpath(d, ROOT) if os.path.abspath(d).startswith(ROOT) else d
@@ -594,7 +605,68 @@ def _run(job: Job):
             "mock": os.environ.get("DEMO_MOCK") == "1",
         },
     })
+    if inbound.ON:                        # so the page keeps checking for part 3 after "done"
+        job.result["inbound"] = {"status": "running", "note": "Finding older posts that should link to this one..."}
     job.set("done", f"Done: {len(edits)} links added in {round(time.time() - t0)}s.")
+
+    # Part 3: links INTO the new post from the site's older posts (inbound.py)
+    if inbound.ON:
+        _inbound(job, page, linkable, pages, post, stripped, site)
+
+
+INBOUND_STYLE = ("background:#EFE7FB;color:#5B2BA8;padding:1px 4px;border-radius:3px;font-weight:600;"
+                 "text-decoration:none;box-shadow:inset 0 -2px 0 #7C4DCC;")
+
+
+def _inbound(job: "Job", page: Dict, linkable: Dict[str, str], pages: List[Dict], post: Dict, stripped: str,
+             site: str) -> None:
+    """Which older posts should link to this one, and exactly where - shown below the before / after."""
+    t0 = time.time()
+    if page.get("url_from") == "made up" and mtc.norm(page["url"]) not in linkable:
+        job.result["inbound"] = {"status": "needs_url", "note": (
+            "This post isn't on the site yet, so older posts have nothing to link to. Enter the URL it will "
+            "have (Post URL, under \"Post URL and sitemap\") and run it again.")}
+        return
+    job.result["inbound"] = {"status": "running", "note": "Finding older posts that should link to this one..."}
+    try:
+        from inventory import Inventory
+        _ib = inbound
+        inv = Inventory.for_site(site)
+        host = urlparse(page["url"]).netloc.lower()
+        m = tm.load_map(host)
+        st = topic_engine.SiteTopics(m, inv) if m else None
+        new_id = sitemap_source.stable_id(page["url"])
+        nodes = pipeline.parse_post(stripped).nodes
+        heads = [n.text for n in nodes if n.tag_name in ("h2", "h3")]
+        body = [n.text for n in nodes if n.tag_name not in ("h1", "h2", "h3", "h4", "h5", "h6")]
+        new_state = {"article": {"title": page["title"], "headings": " | ".join(heads)[:2000],
+                                 "intro": " ".join(body[:3])[:1200]}}
+        new_dict = {k: v for k, v in post.items() if k != "content"}
+
+        def make_site(old: Dict):
+            old_post = {"url": old["url"], "title": old["title"], "meta": old.get("meta", ""),
+                        "content": old["body_html"], "page_type": "blog"}
+            wp = PastedSite(old_post, [p for p in pages if mtc.norm(p["url"]) != mtc.norm(old["url"])] + [new_dict])
+            wp.target_id = new_id
+            return wp
+
+        def highlight(html: str, href: str) -> str:
+            soup = BeautifulSoup(html, "html.parser")
+            for a in soup.find_all("a", href=href):
+                a["style"] = INBOUND_STYLE
+                a["title"] = "The new post's link"
+            return str(soup)
+
+        res = _ib.run(jev_linker.JevClient(), inv, st, new_id, new_state, page["url"], page["title"], site,
+                      make_site, detect_page, highlight, sitemap_source.fetch, say=lambda m: job.log(m))
+        res["seconds"] = round(time.time() - t0)
+        job.result["inbound"] = res
+        linked = sum(1 for r in res["sources"] if r.get("status") == "linked")
+        job.log(f"Inbound: {linked} of {len(res['sources'])} older posts now link to this one ({res['seconds']}s).")
+    except Exception as exc:              # the outbound result above is already complete
+        traceback.print_exc()
+        job.result["inbound"] = {"status": "error", "note": f"Couldn't work out inbound links ({type(exc).__name__}: "
+                                                           f"{str(exc)[:200]})"}
 
 
 # --------------------------------------------------------------------------

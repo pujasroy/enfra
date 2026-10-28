@@ -121,6 +121,10 @@ def _check_anchor_is_patchable(anchor: str, tag) -> None:
     instead of being rejected here, cleanly, like every other bad
     proposal.
     """
+    if tag is not None and tag.find_parent("a") is not None:
+        raise RejectionError(
+            "This text sits inside a link already (e.g. an image card or caption wrapped in one <a>) - "
+            "a link can't go inside another link. Rejecting.")
     if not phrase_is_patchable(tag, anchor):
         raise RejectionError(
             f'new_anchor_text "{anchor}" is a substring of the node\'s flattened text, '
@@ -212,6 +216,22 @@ def _check_generated_text_length(generated_text: str):
         )
 
 
+REWRITE_EXTRA_WORDS = 5     # a rewritten phrase may be at most this many words longer than the words it replaces
+
+
+def _check_rewritten_text(proposal):
+    """GENERATED_INJECTION with rewritten_text: the link words must sit inside it, and it may add only
+    a few words to the sentence."""
+    rw = (getattr(proposal, "rewritten_text", None) or "").strip()
+    if not rw:
+        return
+    if proposal.generated_text not in rw:
+        raise RejectionError(f'generated_text "{proposal.generated_text}" is not part of rewritten_text "{rw}".')
+    extra = len(rw.split()) - len((proposal.existing_plain_text or "").split())
+    if extra > REWRITE_EXTRA_WORDS:
+        raise RejectionError(f'rewritten_text "{rw}" adds {extra} words (max {REWRITE_EXTRA_WORDS}).')
+
+
 def _check_plain_text_is_real_substring(existing_plain_text: Optional[str], node_text: str):
     """
     GENERATED_INJECTION's one grounding requirement. The generated anchor
@@ -288,6 +308,7 @@ def validate_proposal(
         # so this is the one that needs the patchability check, not anchor_text.
         _check_anchor_is_patchable(proposal.existing_plain_text, tag)
         match_text, match_href = proposal.existing_plain_text, None
+        _check_rewritten_text(proposal)
     elif op in (Operation.URL_REPLACE, Operation.STRING_REPLACE,
                 Operation.URL_STRING_REPLACE, Operation.REMOVE_LINK,
                 Operation.GENERATED_REPLACE):
@@ -344,6 +365,8 @@ def validate_proposal(
         # this can ever be written to WordPress - see pipeline.py.
         requires_review=(op in _OPS_WITH_GENERATED_TEXT),
         reason=proposal.reason,
+        replacement_text=((getattr(proposal, "rewritten_text", None) or "").strip() or None)
+        if op == Operation.GENERATED_INJECTION else None,
     )
 
 

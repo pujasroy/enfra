@@ -43,9 +43,10 @@ READS / WRITES
 from __future__ import annotations
 import _paths  # noqa: F401  (finds the shared core/ folder)
 import os
+import re
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import List, Dict, Tuple, Optional
+from typing import List, Dict, Tuple, Optional, Set
 from urllib.parse import urlparse
 
 from parser import parse_post
@@ -65,7 +66,7 @@ MAX_ANCHOR_WORDS = int(os.environ.get("MAX_ANCHOR_WORDS", "5"))
 # the editor's text ("pages losing traction" -> "decaying content pages").
 MAX_REWORD_WORDS = int(os.environ.get("MAX_REWORD_WORDS", "6"))
 from validator import validate_all
-from patcher import apply_all, insert_related_line
+from patcher import apply_all, apply_edit, insert_related_line
 from models import ValidatedEdit, LinkProposal, Operation, Candidate
 from wp_client import WordPressClient
 
@@ -175,7 +176,8 @@ _ADDS_A_LINK = {Operation.INJECTION, Operation.GENERATED_INJECTION}
 CLUSTER_RETRY = __import__("os").environ.get("CLUSTER_RETRY", "1") == "1"
 # the safety net: a cluster page Jev rates at least this related to the post, that still has no
 # link after every round, gets a "Related: <link>" line after its paragraph (always reviewed).
-# At most RELATED_MAX per post; CLUSTER_RELATED_LINE=0 turns it off.
+# One page per "Related:" line (the best Jev fit for that paragraph), at most RELATED_MAX lines per post;
+# CLUSTER_RELATED_LINE=0 turns it off.
 RELATED_LINE = __import__("os").environ.get("CLUSTER_RELATED_LINE", "1") == "1"
 RELATED_MIN = float(__import__("os").environ.get("CLUSTER_RELATED_MIN", "0.80"))
 RELATED_MAX = int(__import__("os").environ.get("CLUSTER_RELATED_MAX", "3"))
@@ -274,12 +276,146 @@ def _run_safety_checks(
     return ok, notes
 
 
+def _trim_rewrite(p, text: str):
+    """MiniMax sometimes sends the WHOLE rewritten sentence (or paragraph) as rewritten_text instead of
+    just the replacement for existing_plain_text. Cut it down to the part that actually changed:
+    compare it with the paragraph, drop the words both share at the start and the end, and keep the
+    anchor inside. Returns the fixed proposal, or the same one when there's nothing to fix."""
+    rw = (getattr(p, "rewritten_text", None) or "").strip()
+    old = p.existing_plain_text or ""
+    if not rw or not old or not p.generated_text or p.generated_text not in rw:
+        return p
+    if len(rw.split()) <= len(old.split()) + 5:
+        return p
+    toks = lambda s: re.findall(r"\S+", s)
+    P, R = toks(text), toks(rw)
+    # where R starts in the paragraph: the longest run of R's first words found in P
+    start = None
+    for k in range(min(6, len(R)), 1, -1):
+        head = R[:k]
+        for i in range(len(P) - k + 1):
+            if P[i:i + k] == head:
+                start = i
+                break
+        if start is not None:
+            break
+    if start is None:
+        return p
+    a = 0
+    while start + a < len(P) and a < len(R) and P[start + a] == R[a]:
+        a += 1
+    # the end: match R's tail backwards against P after the shared start
+    best = None
+    for end in range(len(P), start + a - 1, -1):          # P[start:end] is the original stretch
+        b = 0
+        while b < len(R) - a and end - 1 - b >= start + a and P[end - 1 - b] == R[len(R) - 1 - b]:
+            b += 1
+        if best is None or b > best[1]:
+            best = (end, b)
+    end, b = best
+    anchor = toks(p.generated_text)
+    bare = lambda ws: [w.strip(".,;:!?\"'()[]") for w in ws]
+    ai = next((i for i in range(len(R) - len(anchor) + 1) if bare(R[i:i + len(anchor)]) == bare(anchor)), None)
+    if ai is None:
+        return p
+    a = min(a, ai)                                        # the anchor always stays in the new words
+    b = min(b, len(R) - (ai + len(anchor)))
+    if start + a >= end - b and a > 0:                   # pure insertion: carry the word before it along
+        a -= 1
+    new_words, old_words = R[a:len(R) - b], P[start + a:end - b]
+    if not old_words or not new_words:
+        return p
+    old_s, new_s = " ".join(old_words), " ".join(new_words)
+    if old_s not in text:
+        return p
+    return p.model_copy(update={"existing_plain_text": old_s, "rewritten_text": new_s})
+
+
+def _shown_rewording(p) -> str:
+    """The rewording as Jev is shown it: the rewritten phrase with the link part in [brackets]."""
+    rw = (getattr(p, "rewritten_text", None) or "").strip()
+    if rw and p.generated_text and p.generated_text in rw and rw != p.generated_text:
+        return rw.replace(p.generated_text, f"[{p.generated_text}]", 1)
+    return p.generated_text or ""
+
+
+def _proposal_for(e, proposals):
+    """The proposal a validated edit came from (for the "why not linked" list)."""
+    src = next((p for p in proposals if p.node_id == e.node_id and e.new_anchor_text in
+                (p.generated_text, p.new_anchor_text)), None)
+    return src or LinkProposal.model_construct(node_id=e.node_id, operation=e.operation,
+                                               new_anchor_text=e.new_anchor_text, target_post_id=None,
+                                               reason=e.reason)
+
+
+def _resolve_overlaps(accepted, parsed, proposals):
+    """New links (INJECTION / GENERATED_INJECTION) in one paragraph whose words overlap: the first
+    one keeps them (word links before MiniMax rewordings, then in order); another one moves to a
+    later occurrence of its words if there is one, else it's dropped with the reason.
+    Returns (kept edits, [(proposal, why)])."""
+    text_of = {n.node_id: n.text for n in parsed.nodes}
+    adds = (Operation.INJECTION, Operation.GENERATED_INJECTION)
+
+    def words_of(e):
+        return e.match_anchor_text if e.operation == Operation.GENERATED_INJECTION else e.new_anchor_text
+
+    order = sorted(range(len(accepted)), key=lambda i: (accepted[i].operation != Operation.INJECTION, i))
+    taken: Dict[str, List[Tuple[int, int, str]]] = {}
+    drop: Dict[int, str] = {}
+    for i in order:
+        e = accepted[i]
+        w = words_of(e) or ""
+        if e.operation not in adds or not w:
+            continue
+        text = text_of.get(e.node_id, "")
+        spots = taken.setdefault(e.node_id, [])
+        start, hit = text.find(w), None
+        while start != -1:
+            end = start + len(w)
+            clash = next((t for t in spots if t[0] < end and start < t[1]), None)
+            if clash is None:
+                spots.append((start, end, w))
+                break
+            hit = clash
+            start = text.find(w, start + 1)
+        if start == -1 and hit is not None:
+            drop[i] = (f'Its words "{w}" overlap the link on "{hit[2]}" already placed in this paragraph - '
+                       "two links can't share words.")
+    kept = [e for i, e in enumerate(accepted) if i not in drop]
+    return kept, [(_proposal_for(accepted[i], proposals), why) for i, why in sorted(drop.items())]
+
+
+def _patch_failure(parsed, e, exc) -> str:
+    """Why an edit couldn't be placed in the HTML, in plain words."""
+    w = (e.match_anchor_text if e.operation == Operation.GENERATED_INJECTION else e.new_anchor_text) or ""
+    try:
+        tag = parsed.tag_for(e.node_id)
+        flat = tag.get_text()
+        spans, pos = [], 0
+        for a in tag.find_all("a"):
+            at = a.get_text()
+            k = flat.find(at, pos)
+            if k != -1:
+                spans.append((k, k + len(at), at))
+                pos = k
+        k = flat.find(w)
+        if w and k != -1:
+            hit = next((s for s in spans if s[0] < k + len(w) and k < s[1]), None)
+            if hit:
+                return f'its words "{w}" overlap the link on "{hit[2]}" in this paragraph'
+            return f"its words \"{w}\" are split by formatting the patcher can't cut"
+        return f"its words \"{w}\" weren't found in the paragraph as it now stands"
+    except Exception:
+        return str(exc)
+
+
 def refresh_internal_links(
     post_id: int,
     wp: WordPressClient,
     page_titles: Optional[Dict[int, str]] = None,   # no longer needed: titles come from the inventory
     dry_run: bool = False,
     inventory: Optional[Inventory] = None,
+    select=None,                                   # another target picker (inbound.one_target_selector)
 ) -> RefreshResult:
     # STEP 1: parse
     original_html = wp.fetch_post_html(post_id)
@@ -310,7 +446,7 @@ def refresh_internal_links(
     # STEP 2.5: Jev picks per node. If Jev is unreachable we change NOTHING
     # (not even dead-link removals) rather than guess.
     try:
-        decisions, jev_stats = select_targets(
+        decisions, jev_stats = (select or select_targets)(
             parsed, post_id, inv, site_key, force_node_ids=broken_by_node.keys(),
             site_anchors=site_anchors.load(site_key, exclude_source=post_id), settings=settings,
         )
@@ -328,6 +464,7 @@ def refresh_internal_links(
     must_link = set()
     reserved: Dict[str, List[str]] = {}
     reword_first = set()          # cluster paragraphs: no phrase names the page, so MiniMax rewords first
+    pointer_nodes = set()         # the writer points the reader to a page here: no "is it about it?" check
     keep_links = not getattr(wp, "repair_links", True)   # the web app: editor links are never touched
     for node in parsed.nodes:
         d = decisions.get(node.node_id)
@@ -369,6 +506,8 @@ def refresh_internal_links(
             continue
         if d.source == "cluster" or getattr(d, "cue", False):
             must_link.add(node.node_id)
+        if getattr(d, "cue", False):
+            pointer_nodes.add(node.node_id)
         # the page is Jev's pick; MiniMax only writes the words (MINIMAX_PROMPT=full: Jev's top pages)
         pages = d.targets if mm_proposer.FULL_PROMPT else [d.target]
         nodes_needing_llm.append((node, [_to_candidate(p) for p in pages]))
@@ -378,6 +517,43 @@ def refresh_internal_links(
     from jev_linker import JevClient as _JevClient
     text_of = {n.node_id: n.text for n in parsed.nodes}
     node_of = {n.node_id: n for n in parsed.nodes}
+
+    about: Dict[Tuple[str, int], float] = {}     # Jev: does this paragraph really discuss this page?
+
+    def about_gate(items):
+        """Before MiniMax is asked: drop every (paragraph, page) Jev says the paragraph doesn't really
+        discuss - forcing those made MiniMax change what sentences say (and Jev then refused them)."""
+        if not term_linker.ABOUT_CHECK:
+            return items
+        ask = [(n, c) for n, cands in items if n.node_id not in pointer_nodes for c in cands
+               if (n.node_id, c.target_post_id) not in about and inv.get(c.target_post_id) is not None]
+        if ask:
+            try:
+                scores = term_linker.judge_about(_JevClient(stats=jev_stats),
+                                                 [(n.text, inv.get(c.target_post_id)) for n, c in ask])
+            except Exception:              # no answer: let MiniMax decide, as before
+                scores = [1.0] * len(ask)
+            for (n, c), sc in zip(ask, scores):
+                about[(n.node_id, c.target_post_id)] = sc
+        out = []
+        for n, cands in items:
+            keep = []
+            for c in cands:
+                sc = about.get((n.node_id, c.target_post_id), 1.0)
+                if n.node_id in pointer_nodes or sc >= term_linker.ABOUT_KEEP:
+                    keep.append(c)
+                elif (n.node_id, c.target_post_id) not in gated_out:
+                    gated_out.add((n.node_id, c.target_post_id))
+                    pre_rejected.append((LinkProposal.model_construct(
+                        node_id=n.node_id, operation=Operation.GENERATED_INJECTION, new_anchor_text="",
+                        target_post_id=c.target_post_id, reason=""),
+                        f"Jev: this paragraph doesn't really discuss the page's subject (score {sc:.2f}, needs "
+                        f"{term_linker.ABOUT_KEEP:.2f}) - MiniMax wasn't asked to force it in."))
+            if keep:
+                out.append((n, keep))
+        return out
+
+    gated_out: Set[Tuple[str, int]] = set()
 
     def run_minimax(items, must, reword, words, feedback, quick, extra_reserved):
         """One MiniMax round: the call, then every check (MiniMax only adds links, punctuation, the
@@ -398,6 +574,9 @@ def refresh_internal_links(
         if quick:
             kw["quick"] = True
         failed: List[str] = []
+        items = about_gate(items)
+        if not items:
+            return [], []
         try:
             got = propose_edits_for_nodes_batch(items, all_nodes_in_order=parsed.nodes, **kw)
             failed = list(getattr(got, "failed", None) or [])
@@ -405,7 +584,8 @@ def refresh_internal_links(
             run_notes.append(f"MiniMax failed ({type(exc).__name__}: {str(exc)[:200]}) - the {len(items)} "
                              "paragraph(s) it was asked about got no MiniMax links; phrase links are unaffected.")
             return [], [n.node_id for n, _ in items]
-        got = list(got)
+        got = [_trim_rewrite(p, text_of.get(p.node_id, "")) if p.operation == Operation.GENERATED_INJECTION else p
+               for p in got]
         # MiniMax only adds links (the slim prompt): anything else it sends back is refused here
         if not mm_proposer.FULL_PROMPT:
             pre_rejected.extend((p, f"MiniMax may only add a link ({p.operation.value} refused).")
@@ -446,10 +626,10 @@ def refresh_internal_links(
         if rew and term_linker.REWORD_CHECK:
             try:
                 scores = term_linker.judge_rewordings(_JevClient(stats=jev_stats), [
-                    (text_of.get(p.node_id, ""), p.existing_plain_text, p.generated_text, inv.get(p.target_post_id))
+                    (text_of.get(p.node_id, ""), p.existing_plain_text, _shown_rewording(p), inv.get(p.target_post_id))
                     for p in rew])
                 bad = {id(p): sc for p, sc in zip(rew, scores) if sc < term_linker.REWORD_KEEP}
-                pre_rejected.extend((p, f'Jev: rewording "{p.existing_plain_text}" -> "{p.generated_text}" doesn\'t '
+                pre_rejected.extend((p, f'Jev: rewording "{p.existing_plain_text}" -> "{_shown_rewording(p)}" doesn\'t '
                                         f"clearly name the page or reads wrong (score {bad[id(p)]:.2f}, needs "
                                         f"{term_linker.REWORD_KEEP:.2f}).") for p in rew if id(p) in bad)
                 passed = [p for p in passed if id(p) not in bad]
@@ -490,7 +670,8 @@ def refresh_internal_links(
             return "you left this page out, but a link to it was asked for here."
 
         # round 2: the same paragraph and words, told why the first try didn't work (quick)
-        miss = [pid for pid in cluster_want if pid not in linked_pages()]
+        miss = [pid for pid in cluster_want if pid not in linked_pages()
+                and (cluster_want[pid][0], pid) not in gated_out]      # not about it: no retry there
         if miss and CLUSTER_RETRY:
             by_node: Dict[str, list] = {}
             fb: Dict[str, Dict[int, str]] = {}
@@ -601,6 +782,10 @@ def refresh_internal_links(
 
     accepted, rejected = validate_all(proposals, parsed, wp, current_post_id=post_id)
     rejected = pre_rejected + rejected
+    # each link was checked alone against the paragraph; two new links on overlapping words in one
+    # paragraph can't both be placed: keep the first (word links before rewordings), drop the other
+    accepted, clashes = _resolve_overlaps(accepted, parsed, proposals)
+    rejected += clashes
     # every link that didn't make it, and why - in the run log
     for p, why in rejected:
         page = inv.get(p.target_post_id) if p.target_post_id is not None else None
@@ -623,14 +808,16 @@ def refresh_internal_links(
 
     # STEP 4.5: the safety net - very close cluster pages no round could link get a "Related:" line
     related_edits: List[ValidatedEdit] = []
-    if RELATED_LINE and cluster_want:
+    if RELATED_LINE and cluster_want and getattr(wp, "allow_related_line", True):   # inbound: never
         hrefs = {(e.new_href or "").rstrip("/") for e in accepted}
         left = sorted(((pid, nid, page, fit) for pid, (nid, page, fit) in cluster_want.items()
                        if fit >= RELATED_MIN and (wp.resolve_permalink(pid) or "").rstrip("/") not in hrefs),
                       key=lambda x: -x[3])[:RELATED_MAX]
         by_node: Dict[str, list] = {}
-        for pid, nid, page, fit in left:
-            by_node.setdefault(nid, []).append((wp.resolve_permalink(pid), page.title, fit))
+        for pid, nid, page, fit in left:              # best Jev fit first
+            if nid in by_node:
+                continue                              # one page per "Related:" line - only the best fit
+            by_node[nid] = [(wp.resolve_permalink(pid), page.title, fit)]
         for nid, links in by_node.items():
             try:
                 insert_related_line(parsed, nid, [(h, t) for h, t, _ in links])
@@ -644,7 +831,23 @@ def refresh_internal_links(
                             "could carry the link - added after the paragraph it fits best")))
 
     # STEP 5: patch only what was accepted
-    new_html = apply_all(parsed, accepted) if (accepted or related_edits) else original_html
+    # One edit at a time: an edit that can't be placed in the real HTML (its words run across
+    # formatting the patcher can't split, or an earlier edit in the same paragraph already took
+    # part of them) is skipped and reported, instead of stopping the whole refresh.
+    if accepted or related_edits:
+        placed = []
+        for e in accepted:
+            try:
+                apply_edit(parsed, e)
+                placed.append(e)
+            except RuntimeError as exc:
+                why = _patch_failure(parsed, e, exc)
+                rejected.append((_proposal_for(e, proposals), f"Couldn't be placed in the HTML: {why} - skipped."))
+                print(f"  [patch] skipped one edit in {e.node_id}: {why}")
+        accepted = placed
+        new_html = parsed.render()
+    else:
+        new_html = original_html
     accepted = accepted + related_edits
 
     # STEP 6: safety checks before any write. REMOVE_LINK edits are the

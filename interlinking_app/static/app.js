@@ -27,8 +27,35 @@
     pre, code { font-size: 14px; background: #EEF1F5; border-radius: 4px; }
     pre { padding: 12px; overflow: auto; }`;
 
-  function frameDoc(body) {
-    return `<!doctype html><html><head><meta charset="utf-8"><base target="_blank">
+  // Lazy-loading plugins (WP Rocket, Elementor, a3, ...) leave a blank placeholder in src and keep the
+  // real picture in data-lazy-src / data-src (and the noscript copy is stripped with the page's chrome),
+  // so the panes showed empty boxes. Only the preview is fixed: the HTML you copy stays as it was.
+  const LAZY = [["data-lazy-src", "src"], ["data-src", "src"], ["data-original", "src"],
+                ["data-lazy-srcset", "srcset"], ["data-srcset", "srcset"],
+                ["data-lazy-sizes", "sizes"], ["data-sizes", "sizes"]];
+  function showImages(body) {
+    try {
+      const doc = new DOMParser().parseFromString(`<body>${body}</body>`, "text/html");
+      doc.querySelectorAll("img, source").forEach((im) => {
+        for (const [from, to] of LAZY) {
+          const v = im.getAttribute(from);
+          if (v && !(to === "sizes" && v === "auto")) im.setAttribute(to, v);
+        }
+        const src = im.getAttribute("src") || "";
+        if (src.startsWith("data:image/svg") && !im.getAttribute("srcset")) im.removeAttribute("src");
+        im.removeAttribute("loading");
+      });
+      return doc.body.innerHTML;
+    } catch (_) {
+      return body;
+    }
+  }
+
+  function frameDoc(body, pageUrl) {
+    let base = "";
+    try { base = pageUrl ? new URL(pageUrl).href : ""; } catch (_) { base = ""; }
+    body = showImages(body || "");
+    return `<!doctype html><html><head><meta charset="utf-8"><base target="_blank"${base ? ` href="${base.replace(/"/g, "&quot;")}"` : ""}>
       <link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@600;700&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap" rel="stylesheet">
       <style>${ARTICLE_CSS}</style></head><body>${body}</body></html>`;
   }
@@ -153,7 +180,12 @@
   function showCompare() {
     $("screen-input").hidden = true;
     $("screen-compare").hidden = false;
-    Object.assign(state, { shownBefore: false, drawnBefore: false, drawnAfter: false, zoomed: true, before: null, after: null });
+    Object.assign(state, { shownBefore: false, drawnBefore: false, drawnAfter: false, zoomed: true, before: null, after: null,
+                           shownAfter: false, inboundShown: false });
+    $("inbound").hidden = true;
+    $("inbound-grid").hidden = true;
+    $("inbound-more").hidden = true;
+    $("inbound-detail").innerHTML = '<p class="hint">Pick a post on the left to see exactly where the new post\'s link goes in it.</p>';
     $("post-title").textContent = "Reading your post…";
     $("post-url").textContent = "";
     $("map-sub").textContent = "Reading the site…";
@@ -219,13 +251,14 @@
       if (id !== state.jobId) return;
       if (e.status === 404) {
         return showError("The server restarted, so this refresh was lost",
-          "The free server restarts when it's been idle or updated. Your input is kept - press Try again.", true);
+          "The server restarted (an update, or it ran out of memory on a very big site). Your input is kept - press Try again.", true);
       }
       return showError("Lost contact with the server", e.message, true);
     }
     if (id !== state.jobId) return;
     render(job);
-    if (job.status !== "done" && job.status !== "error") state.timer = setTimeout(poll, 1500);
+    const inboundBusy = job.inbound && job.inbound.status === "running";
+    if ((job.status !== "done" && job.status !== "error") || inboundBusy) state.timer = setTimeout(poll, 1500);
   }
 
   function render(job) {
@@ -240,7 +273,7 @@
     if (job.before_html !== undefined && !state.shownBefore) {
       state.shownBefore = true;
       $("before-wait").hidden = true;
-      $("before-frame").srcdoc = frameDoc(job.before_html);
+      $("before-frame").srcdoc = frameDoc(job.before_html, job.post && job.post.url);
       $("before-frame").hidden = false;
       const n = (job.original_links || []).length;
       $("before-sub").textContent = job.editor_links_kept
@@ -269,7 +302,110 @@
 
     if (job.status === "error") return showError("The refresh stopped", job.error);
     setSteps(stepOf(job), job.status === "done");
-    if (job.status === "done") showAfter(job);
+    if (job.status === "done" && !state.shownAfter) {
+      state.shownAfter = true;
+      showAfter(job);
+    }
+    if (job.status === "done" && job.inbound) renderInbound(job.inbound);
+  }
+
+  // ---------------------------------------------------------------- part 3: inbound
+  function renderInbound(ib) {
+    $("inbound").hidden = false;
+    const busy = ib.status === "running";
+    $("inbound-wait").hidden = !busy;
+    if (busy) { $("inbound-sub").textContent = ib.note || "Finding older posts that should link to this one…"; return; }
+    if (state.inboundShown) return;
+    state.inboundShown = true;
+    const src = ib.sources || [];
+    const linked = src.filter((s) => s.status === "linked").length;
+    $("inbound-sub").textContent = ib.status !== "done" ? (ib.note || "")
+      : src.length ? `${linked} of ${src.length} older posts now link to this one` +
+        (ib.seconds ? ` (${ib.seconds}s` + (ib.jev_cost ? `, Jev $${Number(ib.jev_cost).toFixed(3)}` : "") + ")" : "") +
+        `. ${ib.note || ""}`
+      : `No older posts to suggest: ${ib.note || "none are closely related"}.`;
+    $("inbound-grid").hidden = !src.length;
+    const ul = $("inbound-list");
+    ul.innerHTML = "";
+    src.forEach((s, i) => {
+      const li = el("li", s.status === "linked" ? "c-inlinked" : "c-missed");
+      li.tabIndex = 0;
+      const top = el("div", "c-top");
+      top.append(el("span", "c-state", s.status === "linked" ? "Linked" : "Not linked"));
+      top.append(el("span", "tag tag-type", `#${i + 1}`));
+      top.append(el("span", "c-title", s.title || s.url), el("span", "c-fit", `related ${Math.round((s.fit || 0) * 100)}%`));
+      li.append(top, el("div", "c-detail", s.status === "linked" ? `"${s.anchor}" - ${s.how}` : (s.why || "")));
+      const pick = () => {
+        showInbound(s, li);
+        if (window.innerWidth < 960) $("inbound-detail").scrollIntoView({ behavior: "smooth", block: "start" });
+      };
+      li.addEventListener("click", pick);
+      li.addEventListener("keydown", (ev) => { if (ev.key === "Enter") pick(); });
+      ul.append(li);
+      if (i === 0) showInbound(s, li);
+    });
+    const more = ib.considered || [];
+    $("inbound-more").hidden = !more.length;
+    $("inbound-more-summary").textContent = `${more.length} more related post${more.length === 1 ? "" : "s"}, not suggested`;
+    const cu = $("inbound-considered");
+    cu.innerHTML = "";
+    for (const c of more) {
+      const li = el("li", "c-skipped");
+      const top = el("div", "c-top");
+      const a = el("a", "c-title", c.title || c.url);
+      a.href = c.url; a.target = "_blank"; a.rel = "noopener";
+      top.append(el("span", "tag tag-type", c.kind), a, el("span", "c-fit", `related ${Math.round((c.fit || 0) * 100)}%`));
+      li.append(top);
+      cu.append(li);
+    }
+  }
+
+  function showInbound(s, li) {
+    document.querySelectorAll("#inbound-list li").forEach((x) => x.classList.remove("selected"));
+    li.classList.add("selected");
+    const box = $("inbound-detail");
+    box.innerHTML = "";
+    box.append(el("h3", "", s.title || s.url));
+    const u = el("a", "d-url", s.url);
+    u.href = s.url; u.target = "_blank"; u.rel = "noopener";
+    box.append(u);
+    if (s.status !== "linked") {
+      box.append(el("p", "d-how", `Not linked: ${s.why || "no paragraph could carry the link"}.`));
+      return;
+    }
+    const how = el("p", "d-how");
+    how.append(el("strong", "", `"${s.anchor}"`), ` - ${s.how}.`);
+    if (s.needs_review) how.append(el("span", "tag tag-review", "review"));
+    box.append(how);
+    if (s.paragraph_after) {
+      const pair = el("div", "d-pair");
+      const b = el("div"); b.append(el("b", "", "Before"), document.createTextNode(s.paragraph_before || ""));
+      const a = el("div"); a.append(el("b", "", "After"));
+      const span = el("span"); span.innerHTML = s.paragraph_after;     // our own highlighted HTML from the server
+      span.querySelectorAll("a").forEach((x) => { x.target = "_blank"; x.rel = "noopener"; });
+      a.append(span);
+      pair.append(b, a);
+      box.append(pair);
+    }
+    const act = el("div", "d-actions");
+    const copy = el("button", "ghost", "Copy this post's updated HTML");
+    copy.type = "button";
+    copy.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(s.after_html_clean || ""); copy.textContent = "Copied"; }
+      catch (_) { copy.textContent = "Copy failed - select it in the preview"; }
+      setTimeout(() => (copy.textContent = "Copy this post's updated HTML"), 1800);
+    });
+    act.append(copy);
+    box.append(act);
+    const f = el("iframe");
+    f.title = `${s.title} with the new link`;
+    f.setAttribute("sandbox", "allow-same-origin allow-popups allow-popups-to-escape-sandbox");
+    f.onload = () => {
+      const a = f.contentDocument && f.contentDocument.querySelector('a[title="The new post\'s link"]');
+      if (a) a.scrollIntoView({ block: "center" });
+    };
+    f.srcdoc = frameDoc(s.after_html || "", s.url);
+    box.append(f);
   }
 
   function showError(title, msg, canRetry) {
@@ -490,7 +626,7 @@
     $("after-wait").hidden = true;
     const f = $("after-frame");
     f.onload = onBothLoaded;
-    f.srcdoc = frameDoc(job.after_html);
+    f.srcdoc = frameDoc(job.after_html, job.post && job.post.url);
     f.hidden = false;
     f.classList.add("reveal");
     const s = job.summary || {};
